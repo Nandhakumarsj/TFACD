@@ -18,11 +18,14 @@ could drift.
 from __future__ import annotations
 
 import argparse
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 from tfacd.agentic.factory import build_decision_engine
 from tfacd.agentic.history import EntityHistory
 from tfacd.common.config import load_config
+from tfacd.evaluation.reporting import build_run_manifest, clear_run_logs
 from tfacd.runtime.threat_context import ThreatContextGenerator
 from tfacd.streaming.incident_runner import run_incident
 from tfacd.streaming.pipeline import StreamingIDS
@@ -40,7 +43,10 @@ parser.add_argument("--config", default="configs/edge_iiot.yaml")
 parser.add_argument("--scenarios-config", default="configs/attack_scenarios.yaml")
 parser.add_argument("--speed", type=float, default=None, help="overrides every step's speed_multiplier in the scenario")
 parser.add_argument("--max-incidents", type=int, default=10)
+parser.add_argument("--output-dir", default=None, help="Optional output directory for audit/history logs and manifest.")
+parser.add_argument("--fresh-logs", action="store_true", help="Clear prior audit/history logs before running.")
 args = parser.parse_args()
+started = datetime.now(timezone.utc)
 
 config = load_config(args.config)
 policy = load_config(config["runtime"]["trust_policy_path"])
@@ -79,7 +85,10 @@ incidents = alerts[: args.max_incidents]
 if len(alerts) > args.max_incidents:
     print(f"Feeding the first {args.max_incidents} of {len(alerts)} alerts through the full agentic + trust-boundary path.\n")
 
-output_dir = Path("artifacts/scenarios") / scenario.name
+output_dir = Path(args.output_dir) if args.output_dir else (Path("artifacts/scenarios") / scenario.name)
+output_dir.mkdir(parents=True, exist_ok=True)
+if args.fresh_logs:
+    clear_run_logs([output_dir / "history.jsonl", output_dir / "audit_log.jsonl"])
 history = EntityHistory(persist_path=output_dir / "history.jsonl")
 threat_context_generator = ThreatContextGenerator(config["runtime"]["threat_context_mapping"], known_classes=ids.classes)
 decision_engine = build_decision_engine(config, history)
@@ -167,3 +176,26 @@ if scenario.expected_capability is not None:
           "at some point in this run (reported, not forced - the trust boundary decided this for real on the replayed evidence).")
 print(f"\naudit log: {output_dir / 'audit_log.jsonl'}")
 print(f"history: {output_dir / 'history.jsonl'}")
+manifest = build_run_manifest(
+    experiment=f"Attack scenario case study: {scenario.name}",
+    config_paths={
+        "experiment": args.config,
+        "scenarios": args.scenarios_config,
+        "trust_policy": config["runtime"]["trust_policy_path"],
+    },
+    source_paths=[__file__, "src/tfacd/streaming/incident_runner.py"],
+    model_name=config.get("agentic", {}).get("llm", {}).get("model")
+    if config.get("agentic", {}).get("decision_engine", {}).get("engine") == "llm"
+    else "template",
+    start_time=started,
+    extra={
+        "scenario_name": scenario.name,
+        "fresh_logs": bool(args.fresh_logs),
+        "max_incidents": args.max_incidents,
+        "incidents_evaluated": len(incidents),
+        "alert_type_counts": alert_type_counts,
+        "expected_capability": scenario.expected_capability,
+        "expected_capability_executed": expected_capability_seen,
+    },
+)
+(output_dir / "experiment_manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")

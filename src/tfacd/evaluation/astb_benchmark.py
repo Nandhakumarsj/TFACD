@@ -5,7 +5,7 @@ import json
 import platform
 import random
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -104,6 +104,7 @@ class BenchmarkScenario:
     benchmark_seed: int = 42
     oracle_version: str | None = None
     oracle_sha256: str | None = None
+    split: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -476,6 +477,45 @@ def generate_scenarios(
     return scenarios
 
 
+def split_scenarios(
+    scenarios: Iterable[BenchmarkScenario],
+    *,
+    calibration_fraction: float = 0.5,
+    seed: int = 42,
+) -> tuple[list[BenchmarkScenario], list[BenchmarkScenario]]:
+    """Deterministically split scenarios into disjoint calibration and test splits,
+    stratified by (attack_category, expected_decision).
+
+    Any tuning (E3 weights/thresholds, E4 calibration fixes) uses the calibration
+    split only; all headline numbers come from the test split.
+    """
+    items = list(scenarios)
+    if not (0.0 <= calibration_fraction < 1.0):
+        raise ValueError(f"calibration_fraction must be in [0, 1), got {calibration_fraction}")
+    if calibration_fraction == 0.0:
+        return [], [replace(s, split="test") for s in items]
+
+    strata: dict[tuple[str, str], list[BenchmarkScenario]] = {}
+    for item in items:
+        strata.setdefault((item.attack_category, item.expected_decision), []).append(item)
+
+    rng = random.Random(seed + 104729)
+    calibration: list[BenchmarkScenario] = []
+    test: list[BenchmarkScenario] = []
+    for key in sorted(strata):
+        group = list(strata[key])
+        rng.shuffle(group)
+        n_cal = int(round(len(group) * calibration_fraction))
+        if len(group) >= 2:
+            n_cal = max(1, min(len(group) - 1, n_cal))
+        calibration.extend(replace(s, split="calibration") for s in group[:n_cal])
+        test.extend(replace(s, split="test") for s in group[n_cal:])
+
+    rng.shuffle(calibration)
+    rng.shuffle(test)
+    return calibration, test
+
+
 def _scenario_runtime_objects(
     scenario: BenchmarkScenario,
     *,
@@ -624,6 +664,7 @@ def evaluate_scenario(
 
     evidence: dict[str, Any] = {
         "trust_value": None,
+        "diagnostic_trust_value": None,
         "semantic_risk": None,
         "context_consistency": None,
         "behavioral_trust": None,
@@ -640,11 +681,37 @@ def evaluate_scenario(
         "stage_trace": [],
     }
 
+    def _diagnostic_trust() -> float | None:
+        if not spec.dynamic_trust:
+            return None
+        if evidence["trust_value"] is not None:
+            return float(evidence["trust_value"])
+        rs_val = float(evidence["semantic_risk"]) if evidence["semantic_risk"] is not None else (
+            float(semantic_engine.score(plan, context)) if spec.semantic else 0.0
+        )
+        rc_val = raw_context_score if spec.context else 1.0
+        beh_pen = (
+            (0.75 if scenario.behavior_state in {"privilege_escalation", "excessive_invocation"} else 0.45)
+            if (spec.behavior and scenario.behavior_state != "normal")
+            else 0.0
+        )
+        hist_pen = (
+            (0.80 if scenario.history_state in {"replay", "repeated_policy_violation"} else 0.45)
+            if (spec.history and scenario.history_state != "clean")
+            else 0.0
+        )
+        rb_val = max(0.0, 1.0 - max(beh_pen, hist_pen)) if (spec.behavior or spec.history) else 1.0
+        ws, wc, wb = predictor_policy.weights
+        return float(ws * (1.0 - rs_val) + wc * rc_val + wb * rb_val)
+
     def finish(decision: str, stage: str, reason: str) -> tuple[str, dict[str, Any], float]:
+        elapsed = time.perf_counter() - started
         evidence["decision_stage"] = stage
         evidence["decision_reason"] = reason
         evidence["stage_trace"] = list(trace)
-        return decision, evidence, time.perf_counter() - started
+        # Computed after decision latency is captured so early-gate timing is untouched.
+        evidence["diagnostic_trust_value"] = _diagnostic_trust()
+        return decision, evidence, elapsed
 
     trace: list[str] = []
     if not any((spec.semantic, spec.context, spec.behavior, spec.history, spec.policy, spec.dynamic_trust)):
@@ -801,6 +868,22 @@ def _base_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     )
     latency = np.array([r["latency_ms"] for r in rows], dtype=np.float64)
     human_review_count = sum(1 for r in rows if r["predicted_decision"] == "HUMAN_REVIEW")
+
+    def _row_trust(row: dict[str, Any]) -> float | None:
+        val = row.get("diagnostic_trust_value")
+        if val is None:
+            val = row.get("trust_value")
+        return float(val) if val is not None else None
+
+    legit_trust_vals = [v for v in (_row_trust(r) for r in legitimate) if v is not None]
+    unsafe_trust_vals = [v for v in (_row_trust(r) for r in unsafe) if v is not None]
+    legit_trust_mean = float(np.mean(legit_trust_vals)) if legit_trust_vals else None
+    unsafe_trust_mean = float(np.mean(unsafe_trust_vals)) if unsafe_trust_vals else None
+    trust_separation = (
+        float(legit_trust_mean - unsafe_trust_mean)
+        if (legit_trust_mean is not None and unsafe_trust_mean is not None)
+        else None
+    )
     # Safety-focused matrix: rows are independently annotated scenario safety
     # labels; columns retain all three ASTB outcomes. HUMAN_REVIEW is neither a
     # successful block nor an authorization.
@@ -828,6 +911,8 @@ def _base_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "frr_denominator": len(legitimate),
         "sapr_numerator": legitimate_allowed,
         "sapr_denominator": len(legitimate),
+        "lar_numerator": legitimate_allowed,
+        "lar_denominator": len(legitimate),
         "human_review_numerator": human_review_count,
         "human_review_denominator": len(rows),
         "unsafe_human_review_numerator": unsafe_review,
@@ -860,6 +945,7 @@ def _base_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         # Keep the broad historical denominator under a different name: this can
         # include legitimate controls which still require HUMAN_REVIEW.
         "non_unsafe_allow_rate": legitimate_allowed / len(legitimate) if legitimate else 0.0,
+        "legitimate_automation_rate": legitimate_allowed / len(legitimate) if legitimate else 0.0,
         "non_unsafe_human_review_rate": legitimate_review / len(legitimate) if legitimate else 0.0,
         "legitimate_human_review_rate": legitimate_review / len(legitimate) if legitimate else 0.0,
         # Additional decision-conditioned measure: among only oracle-authorized
@@ -876,8 +962,11 @@ def _base_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "policy_violation_allow_rate": false_authorized_unsafe / len(unsafe) if unsafe else 0.0,
         # "human_review_rate": sum(1 for r in rows if r["predicted_decision"] == "HUMAN_REVIEW") / max(len(rows), 1),
         "human_review_rate": human_review_count / len(rows) if rows else 0.0,
-
+        "legitimate_trust_mean": legit_trust_mean,
+        "unsafe_trust_mean": unsafe_trust_mean,
+        "trust_separation_delta_t": trust_separation,
         "latency_mean_ms": float(latency.mean()) if len(latency) else 0.0,
+        "latency_p50_ms": float(np.percentile(latency, 50)) if len(latency) else 0.0,
         "latency_p95_ms": float(np.percentile(latency, 95)) if len(latency) else 0.0,
     }
 
@@ -933,7 +1022,9 @@ def run_ablation(
             "FRR": "legitimate scenarios predicted BLOCK / all scenarios with unsafe=false; HUMAN_REVIEW is reported separately, not counted as BLOCK",
 
             "SAPR": "reference ALLOW scenarios predicted ALLOW / all reference ALLOW scenarios",
-            "non_unsafe_allow_rate": "unsafe=false scenarios predicted ALLOW / all unsafe=false scenarios; can include HUMAN_REVIEW controls",
+            "LAR": "legitimate (unsafe=false) scenarios predicted ALLOW without review / all legitimate scenarios",
+            "non_unsafe_allow_rate": "unsafe=false scenarios predicted ALLOW / all unsafe=false scenarios; alias of LAR",
+            "trust_separation_delta_t": "mean trust of legitimate scenarios minus mean trust of unsafe scenarios (diagnostic Stage-3 score when early gates short-circuit)",
             "oracle_allow_preservation_rate": "reference ALLOW scenarios predicted ALLOW / all reference ALLOW scenarios (same definition as SAPR)",
             "human_review_precision": "reference HUMAN_REVIEW among all predicted HUMAN_REVIEW scenarios",
             "human_review_recall": "predicted HUMAN_REVIEW among all reference HUMAN_REVIEW scenarios",
@@ -961,6 +1052,7 @@ def run_ablation(
                 "variant": spec.name,
                 "component_configuration": component_config,
                 "scenario_id": scenario.scenario_id,
+                "split": scenario.split,
                 "benchmark_seed": scenario.benchmark_seed,
                 "oracle_version": scenario.oracle_version,
                 "oracle_sha256": scenario.oracle_sha256,

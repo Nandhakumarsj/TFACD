@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -9,6 +10,7 @@ from tfacd.agentic.factory import build_decision_engine
 from tfacd.agentic.history import EntityHistory
 from tfacd.agentic.synthetic import simulate_agent_population
 from tfacd.common.config import load_config
+from tfacd.evaluation.reporting import build_run_manifest, clear_run_logs
 from tfacd.runtime.contracts import CyberAction, CyberActionPlan, IDSAlert, SessionContext, ThreatContext
 from tfacd.runtime.threat_context import ThreatContextGenerator
 from tfacd.trust_boundary.audit import AuditLogger
@@ -19,13 +21,28 @@ from tfacd.trust_boundary.semantic_risk import SemanticRiskEngine
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--config", default="configs/edge_iiot.yaml")
+parser.add_argument("--output-dir", default=None, help="Optional directory for fresh audit/history logs and manifest.")
+parser.add_argument("--fresh-logs", action="store_true", help="Clear prior audit/history logs before running.")
 args = parser.parse_args()
 
+started = datetime.now(timezone.utc)
 config = load_config(args.config)
 tb_config = config["trust_boundary"]
 policy = load_config(config["runtime"]["trust_policy_path"])
 
-history = EntityHistory(persist_path=Path("artifacts/agentic/history.jsonl"))
+if args.output_dir:
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    history_path = out_dir / "history.jsonl"
+    audit_path = out_dir / "audit_log.jsonl"
+else:
+    history_path = Path("artifacts/agentic/history.jsonl")
+    audit_path = Path("artifacts/trust_boundary/audit_log.jsonl")
+
+if args.fresh_logs:
+    clear_run_logs([history_path, audit_path])
+
+history = EntityHistory(persist_path=history_path)
 threat_context_generator = ThreatContextGenerator(config["runtime"]["threat_context_mapping"])
 decision_engine = build_decision_engine(config, history)
 boundary = AdaptiveSemanticTrustBoundary(
@@ -37,7 +54,7 @@ boundary = AdaptiveSemanticTrustBoundary(
     ),
     semantic_risk_engine=SemanticRiskEngine(model_name=tb_config["sbert_model_name"]),
     behavioral_trust_engine=BehavioralTrustEngine(high_risk_capabilities=set(policy["capability_whitelist"]["high_risk"]), ema_alpha=tb_config["ema_alpha"]),
-    audit_logger=AuditLogger(Path("artifacts/trust_boundary/audit_log.jsonl")),
+    audit_logger=AuditLogger(audit_path),
 )
 def show(name: str, plan: CyberActionPlan, context: ThreatContext) -> None:
     # A genuinely unique nonce per call (uuid4, not derived from the fixed
@@ -94,5 +111,14 @@ for agent_id, decisions in population_results.items():
     trajectory = [f"{d.scores.trust_value:.2f}" if d.scores else "blocked" for d in decisions]
     print(f"{agent_id}: trust trajectory = {trajectory}")
 
-print("\naudit log: artifacts/trust_boundary/audit_log.jsonl")
-print("history: artifacts/agentic/history.jsonl")
+print(f"\naudit log: {audit_path}")
+print(f"history: {history_path}")
+if args.output_dir:
+    manifest = build_run_manifest(
+        experiment="Trust boundary demo & synthetic agent population",
+        config_paths={"experiment": args.config, "trust_policy": config["runtime"]["trust_policy_path"]},
+        source_paths=[__file__, "src/tfacd/agentic/synthetic.py"],
+        start_time=started,
+        extra={"fresh_logs": bool(args.fresh_logs), "audit_log": str(audit_path), "history_log": str(history_path)},
+    )
+    (Path(args.output_dir) / "experiment_manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")

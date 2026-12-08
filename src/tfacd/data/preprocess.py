@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -181,6 +182,48 @@ def _save_prepared(
     )
 
 
+def _write_session_split_manifest(
+    output_dir: Path,
+    session_meta: pd.DataFrame,
+    train_ids: np.ndarray,
+    val_ids: np.ndarray,
+    test_ids: np.ndarray,
+    *,
+    split_parameters: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist split hashes without publishing raw endpoint/session identifiers."""
+    def fingerprint(ids: np.ndarray) -> tuple[int, str]:
+        if len(ids) == 0:
+            values: list[str] = []
+        else:
+            values = sorted(
+                str(value)
+                for value in session_meta.iloc[ids]["session_id"].drop_duplicates().tolist()
+            )
+        encoded = "\n".join(values).encode("utf-8")
+        return len(values), hashlib.sha256(encoded).hexdigest()
+
+    counts_and_hashes = {
+        name: fingerprint(indices)
+        for name, indices in (("train", train_ids), ("validation", val_ids), ("test", test_ids))
+    }
+    hashes = {name: item[1] for name, item in counts_and_hashes.items()}
+    overall = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode("utf-8")).hexdigest()
+    payload = {
+        "manifest_version": 1,
+        "method": "flow/session-disjoint split; chronological ordering when configured",
+        "split_parameters": split_parameters,
+        "sessions_per_split": {name: item[0] for name, item in counts_and_hashes.items()},
+        "session_id_sha256_by_split": hashes,
+        "session_split_sha256": overall,
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "session_split_manifest.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    return payload
+
+
 def _sequences_to_tensor(
     transformer: ColumnTransformer,
     features: pd.DataFrame,
@@ -222,8 +265,9 @@ def _preprocess_row_based(config: dict[str, Any], frame: pd.DataFrame) -> Prepar
             inactivity_seconds=temporal_cfg.get("inactivity_seconds", 30.0),
             label_column=target_col,
         )
+        chronological = bool(temporal_cfg.get("chronological_split", True))
         train_ids, val_ids, test_ids = _split_temporal_ids_by_session(
-            seq_meta, test_size=test_size, val_size=val_size, seed=seed, chronological=True
+            seq_meta, test_size=test_size, val_size=val_size, seed=seed, chronological=chronological
         )
         if len(train_ids) == 0 or len(val_ids) == 0 or len(test_ids) == 0:
             raise ValueError(
@@ -231,6 +275,16 @@ def _preprocess_row_based(config: dict[str, Any], frame: pd.DataFrame) -> Prepar
                 f"Found train={len(train_ids)}, val={len(val_ids)}, test={len(test_ids)} windows across "
                 f"{seq_meta['session_id'].nunique()} session(s)."
             )
+        split_manifest = _write_session_split_manifest(
+            Path(cfg["output_dir"]), seq_meta, train_ids, val_ids, test_ids,
+            split_parameters={
+                "seed": seed, "split_strategy": "session_temporal", "test_size": test_size,
+                "validation_size": val_size, "timestamp_column": timestamp_column,
+                "inactivity_seconds": temporal_cfg.get("inactivity_seconds", 30.0),
+                "group_columns": temporal_cfg.get("group_columns"),
+                "chronological_split": chronological,
+            },
+        )
         idx_train = window_indices[train_ids, 0]
         idx_val = window_indices[val_ids, 0]
         idx_test = window_indices[test_ids, 0]
@@ -242,6 +296,7 @@ def _preprocess_row_based(config: dict[str, Any], frame: pd.DataFrame) -> Prepar
             "sessions_train": int(seq_meta.iloc[train_ids]["session_id"].nunique()),
             "sessions_val": int(seq_meta.iloc[val_ids]["session_id"].nunique()),
             "sessions_test": int(seq_meta.iloc[test_ids]["session_id"].nunique()),
+            "session_split_sha256": split_manifest["session_split_sha256"],
         }
     elif split_strategy == "row_random":
         idx = np.arange(len(y))
@@ -266,6 +321,7 @@ def _preprocess_row_based(config: dict[str, Any], frame: pd.DataFrame) -> Prepar
     auto_drop = sorted(set(auto_drop))
     metadata = {
         "split_mode": "row",
+        "seed": seed,
         **split_metadata,
         "target_column": target_col,
         "input_columns": list(x.columns),
@@ -471,16 +527,28 @@ def _preprocess_temporal(config: dict[str, Any], frame: pd.DataFrame) -> Prepare
             "No flow/session windows were produced. Lower sequence_length or inspect the dataset."
         )
 
-    encoder = LabelEncoder()
-    y = encoder.fit_transform(seq_meta["label"].astype(str))
-
+    # The canonical split is derived from single-observation session metadata.
+    # This prevents short sessions disappearing before L>1 windows are created
+    # from changing split membership relative to the L=1 baseline.
+    singleton_meta, singleton_indices = build_sequence_index(
+        frame, sequence_length=1, stride=1, timestamp_column=timestamp_column,
+        group_columns=temporal_cfg.get("group_columns"),
+        inactivity_seconds=temporal_cfg.get("inactivity_seconds", 30.0),
+        label_column=target_col,
+    )
     seed = int(config.get("seed", 42))
     test_size = float(cfg.get("test_size", 0.15))
     val_size = float(cfg.get("validation_size", 0.15))
-    train_ids, val_ids, test_ids = _split_temporal_ids_by_session(
-        seq_meta, test_size, val_size, seed=seed,
-        chronological=bool(temporal_cfg.get("chronological_split", True)),
+    chronological = bool(temporal_cfg.get("chronological_split", True))
+    train_single_ids, val_single_ids, test_single_ids = _split_temporal_ids_by_session(
+        singleton_meta, test_size, val_size, seed=seed, chronological=chronological,
     )
+    train_sessions = set(singleton_meta.iloc[train_single_ids]["session_id"].astype(str))
+    val_sessions = set(singleton_meta.iloc[val_single_ids]["session_id"].astype(str))
+    test_sessions = set(singleton_meta.iloc[test_single_ids]["session_id"].astype(str))
+    train_ids = np.flatnonzero(seq_meta["session_id"].astype(str).isin(train_sessions).to_numpy())
+    val_ids = np.flatnonzero(seq_meta["session_id"].astype(str).isin(val_sessions).to_numpy())
+    test_ids = np.flatnonzero(seq_meta["session_id"].astype(str).isin(test_sessions).to_numpy())
 
     # REVIEW FIX (P0 - leakage-safe split fallback): this used to silently fall
     # back to a random sequence-level train_test_split whenever the session-safe
@@ -494,7 +562,7 @@ def _preprocess_temporal(config: dict[str, Any], frame: pd.DataFrame) -> Prepare
     # different session/group_columns, or accept the tradeoff explicitly) rather
     # than unknowingly training/evaluating on a leaky split.
     if len(train_ids) == 0 or len(val_ids) == 0 or len(test_ids) == 0:
-        total_sessions = int(seq_meta["session_id"].nunique())
+        total_sessions = int(singleton_meta["session_id"].nunique())
         raise ValueError(
             "Session-safe temporal split failed: could not assign every split "
             f"(train={len(train_ids)}, val={len(val_ids)}, test={len(test_ids)}) "
@@ -509,8 +577,26 @@ def _preprocess_temporal(config: dict[str, Any], frame: pd.DataFrame) -> Prepare
             "path with full awareness of the leakage tradeoff."
         )
 
+    split_manifest = _write_session_split_manifest(
+        Path(cfg["output_dir"]), singleton_meta, train_single_ids, val_single_ids, test_single_ids,
+        split_parameters={
+            "seed": seed, "split_strategy": "session_temporal", "test_size": test_size,
+            "validation_size": val_size, "timestamp_column": timestamp_column,
+            "inactivity_seconds": temporal_cfg.get("inactivity_seconds", 30.0),
+            "group_columns": temporal_cfg.get("group_columns"),
+            "chronological_split": chronological,
+        },
+    )
+    # Use a shared class vocabulary across L=1 and L>1. A class absent from
+    # sequence endpoints should be reported with zero support, not removed.
+    encoder = LabelEncoder()
+    encoder.fit(frame[target_col].astype(str).fillna("UNKNOWN"))
+    y = encoder.transform(seq_meta["label"].astype(str))
+
     features, _ = _feature_columns(frame, cfg, label_col, attack_type, target_col)
-    train_rows = np.unique(window_indices[train_ids].reshape(-1))
+    # Fit on the same raw training-session rows as L=1, not only rows included
+    # in one of the complete L-length windows.
+    train_rows = np.unique(singleton_indices[train_single_ids].reshape(-1))
     transformer, numeric, categorical = _build_transformer(features.iloc[train_rows])
     transformer.fit(features.iloc[train_rows])
 
@@ -518,14 +604,20 @@ def _preprocess_temporal(config: dict[str, Any], frame: pd.DataFrame) -> Prepare
     x_val_arr = _sequences_to_tensor(transformer, features, window_indices, val_ids)
     x_test_arr = _sequences_to_tensor(transformer, features, window_indices, test_ids)
 
-    heldout_row_indices = np.unique(window_indices[test_ids][:, -1])
+    # Preserve one endpoint row index per sequence IN PREDICTION ORDER. This is
+    # required to compare the L=1 and L>1 models on exactly the same held-out rows.
+    heldout_row_indices = window_indices[test_ids][:, -1].astype(np.int64, copy=False)
 
     out = Path(cfg["output_dir"])
     out.mkdir(parents=True, exist_ok=True)
-    seq_meta.iloc[test_ids].to_json(out / "test_sequence_index.json", orient="records", indent=2)
+    test_sequence_meta = seq_meta.iloc[test_ids].copy()
+    test_sequence_meta["final_row_index"] = heldout_row_indices
+    test_sequence_meta.to_json(out / "test_sequence_index.json", orient="records", indent=2)
 
     metadata = {
         "split_mode": "temporal_sequence",
+        "split_strategy": "session_temporal",
+        "seed": seed,
         "target_column": target_col,
         "input_columns": list(features.columns),
         "numeric_columns": numeric,
@@ -542,6 +634,10 @@ def _preprocess_temporal(config: dict[str, Any], frame: pd.DataFrame) -> Prepare
         "sequences_train": int(len(train_ids)),
         "sequences_val": int(len(val_ids)),
         "sequences_test": int(len(test_ids)),
+        "sessions_train": int(singleton_meta.iloc[train_single_ids]["session_id"].nunique()),
+        "sessions_val": int(singleton_meta.iloc[val_single_ids]["session_id"].nunique()),
+        "sessions_test": int(singleton_meta.iloc[test_single_ids]["session_id"].nunique()),
+        "session_split_sha256": split_manifest["session_split_sha256"],
     }
     return _save_prepared(
         out,
