@@ -59,7 +59,7 @@ ddos_segment_isolation:
       speed_multiplier: 60.0
     - label: baseline_temp_humidity_resumed
       csv_path: "C:/Users/pg/Project/datasets/Edge_IIoT/Normal traffic/Temperature_and_Humidity/Temperature_and_Humidity.csv"
-      pcap_path: "C:/Users/pg/Project/datasets/Edge_IIoT/Normal traffic/Temperature_runand_Humidity/Temperature_and_Humidity.pcap"
+      pcap_path: "C:/Users/pg/Project/datasets/Edge_IIoT/Normal traffic/Temperature_and_Humidity/Temperature_and_Humidity.pcap"
       max_records: 50
       speed_multiplier: 60.0
 
