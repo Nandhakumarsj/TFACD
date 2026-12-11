@@ -1,3 +1,8 @@
+import sys
+from types import SimpleNamespace
+
+import pytest
+
 from tfacd.runtime.contracts import CyberActionPlan, IDSAlert, ThreatContext
 from tfacd.trust_boundary.semantic_risk import SemanticRiskEngine
 
@@ -34,6 +39,50 @@ def test_fallback_is_used_without_network_call():
     assert engine._model is None
     assert engine._model_load_failed is True
     assert engine._fallback_vectorizer is not None
+
+
+def test_sbert_engine_uses_requested_device(monkeypatch):
+    observed = {}
+
+    class _SentenceTransformer:
+        def __init__(self, model_name, *, device):
+            observed["model_name"] = model_name
+            observed["device"] = device
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        SimpleNamespace(SentenceTransformer=_SentenceTransformer),
+    )
+    engine = SemanticRiskEngine(device="cuda", allow_fallback=False)
+
+    engine._get_model()
+
+    assert observed == {"model_name": "all-MiniLM-L6-v2", "device": "cuda"}
+    assert engine.backend_used == "sbert"
+
+
+def test_sbert_load_failure_is_explicit_when_fallback_is_disabled(monkeypatch):
+    class _SentenceTransformer:
+        def __init__(self, *_args, **_kwargs):
+            raise OSError("model weights unavailable")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        SimpleNamespace(SentenceTransformer=_SentenceTransformer),
+    )
+    engine = SemanticRiskEngine(device="cuda", allow_fallback=False)
+
+    with pytest.raises(RuntimeError, match="Unable to load SentenceTransformer"):
+        engine._get_model()
+
+    assert engine._fallback_vectorizer is None
+
+
+def test_semantic_engine_rejects_unsupported_device():
+    with pytest.raises(ValueError, match="device must be"):
+        SemanticRiskEngine(device="tpu")
 
 
 def test_naturally_phrased_on_topic_rationale_not_spuriously_penalized():

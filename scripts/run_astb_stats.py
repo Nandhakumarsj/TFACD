@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -107,9 +107,10 @@ def main() -> int:
     parser.add_argument("--output-dir", default=None)
     args = parser.parse_args()
 
-    started = datetime.now(timezone.utc)
+    started = datetime.now(UTC)
     ablation_dir = Path(args.ablation_dir)
     out_dir = Path(args.output_dir) if args.output_dir else ablation_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     input_csvs = [
         ablation_dir / "component_ablation_rows.csv",

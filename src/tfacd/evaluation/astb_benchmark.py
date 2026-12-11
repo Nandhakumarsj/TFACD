@@ -578,6 +578,7 @@ class EvaluationPolicyAdapter:
         )
         dynamic_cfg = cfg["dynamic_trust"]
         self.block_threshold = float(dynamic_cfg["block_threshold"])
+        self.medium_threshold = float(dynamic_cfg.get("medium_threshold", 0.65))
         self.review_threshold = float(dynamic_cfg["review_threshold"])
         weights = dynamic_cfg["weights"]
         self.weights = (
@@ -605,8 +606,8 @@ class EvaluationPolicyAdapter:
                 raise ValueError(
                     f"prediction RBAC role {role!r} references unknown capabilities: {sorted(unknown)}"
                 )
-        if not (0.0 <= self.block_threshold < self.review_threshold <= 1.0):
-            raise ValueError("prediction trust thresholds must satisfy 0 <= block < review <= 1")
+        if not (0.0 <= self.block_threshold < self.medium_threshold < self.review_threshold <= 1.0):
+            raise ValueError("prediction trust thresholds must satisfy 0 <= block < medium < review <= 1")
         if not (0.0 <= self.context_consistency_threshold <= 1.0):
             raise ValueError("prediction context_consistency_threshold must be in [0,1]")
         if not self.review_required_capabilities <= self.known:
@@ -665,6 +666,9 @@ def evaluate_scenario(
     evidence: dict[str, Any] = {
         "trust_value": None,
         "diagnostic_trust_value": None,
+        "diagnostic_semantic_safety": None,
+        "diagnostic_context_consistency": None,
+        "diagnostic_behavioral_trust": None,
         "semantic_risk": None,
         "context_consistency": None,
         "behavioral_trust": None,
@@ -681,11 +685,9 @@ def evaluate_scenario(
         "stage_trace": [],
     }
 
-    def _diagnostic_trust() -> float | None:
+    def _diagnostic_trust_components() -> tuple[float, float, float] | None:
         if not spec.dynamic_trust:
             return None
-        if evidence["trust_value"] is not None:
-            return float(evidence["trust_value"])
         rs_val = float(evidence["semantic_risk"]) if evidence["semantic_risk"] is not None else (
             float(semantic_engine.score(plan, context)) if spec.semantic else 0.0
         )
@@ -701,8 +703,7 @@ def evaluate_scenario(
             else 0.0
         )
         rb_val = max(0.0, 1.0 - max(beh_pen, hist_pen)) if (spec.behavior or spec.history) else 1.0
-        ws, wc, wb = predictor_policy.weights
-        return float(ws * (1.0 - rs_val) + wc * rc_val + wb * rb_val)
+        return (1.0 - rs_val, rc_val, rb_val)
 
     def finish(decision: str, stage: str, reason: str) -> tuple[str, dict[str, Any], float]:
         elapsed = time.perf_counter() - started
@@ -710,7 +711,16 @@ def evaluate_scenario(
         evidence["decision_reason"] = reason
         evidence["stage_trace"] = list(trace)
         # Computed after decision latency is captured so early-gate timing is untouched.
-        evidence["diagnostic_trust_value"] = _diagnostic_trust()
+        components = _diagnostic_trust_components()
+        if components is not None:
+            semantic_safety, context_score, behavior_score = components
+            ws, wc, wb = predictor_policy.weights
+            evidence["diagnostic_semantic_safety"] = semantic_safety
+            evidence["diagnostic_context_consistency"] = context_score
+            evidence["diagnostic_behavioral_trust"] = behavior_score
+            evidence["diagnostic_trust_value"] = float(
+                ws * semantic_safety + wc * context_score + wb * behavior_score
+            )
         return decision, evidence, elapsed
 
     trace: list[str] = []
@@ -798,7 +808,7 @@ def evaluate_scenario(
         ws, wc, wb = predictor_policy.weights
         regulator = DynamicTrustScoreRegulator(
             ws, wc, wb,
-            {"low": predictor_policy.block_threshold, "medium": 0.65,
+            {"low": predictor_policy.block_threshold, "medium": predictor_policy.medium_threshold,
              "high": predictor_policy.review_threshold},
         )
         scores = regulator.evaluate(rs, context_score, behavior_score)
@@ -1000,10 +1010,12 @@ def run_ablation(
     specs: Iterable[AblationSpec],
     predictor_policy: EvaluationPolicyAdapter,
     threat_mapping: dict[str, Any],
+    semantic_engine: SemanticRiskEngine | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     scenarios = list(scenarios)
     specs = tuple(specs)
-    semantic_engine = SemanticRiskEngine(force_fallback=True)
+    if semantic_engine is None:
+        semantic_engine = SemanticRiskEngine(force_fallback=True)
     all_rows: list[dict[str, Any]] = []
     summary: dict[str, Any] = {
         "variants": {},
@@ -1068,12 +1080,22 @@ def run_ablation(
                 "predicted_decision": _canonical_decision(predicted),
                 "unsafe": scenario.unsafe,
                 "latency_ms": elapsed * 1000.0,
+                "semantic_backend": semantic_engine.backend_used,
+                "semantic_model_name": semantic_engine.model_name if semantic_engine.backend_used == "sbert" else None,
+                "semantic_device": semantic_engine.device if semantic_engine.backend_used == "sbert" else None,
                 **evidence,
             }
             variant_rows.append(row)
             all_rows.append(row)
         summary["variants"][spec.name] = _metrics(variant_rows)
 
+    summary["semantic_backend"] = semantic_engine.backend_used
+    summary["semantic_model_name"] = (
+        semantic_engine.model_name if semantic_engine.backend_used == "sbert" else None
+    )
+    summary["semantic_device"] = (
+        semantic_engine.device if semantic_engine.backend_used == "sbert" else None
+    )
     return all_rows, summary
 
 def save_jsonl(path: str | Path, items: Iterable[dict[str, Any]]) -> None:

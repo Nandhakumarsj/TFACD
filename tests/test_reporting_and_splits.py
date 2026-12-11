@@ -90,6 +90,7 @@ def test_reporting_helpers_labels_manifest_clearing_and_tables(tmp_path):
     assert "start_time_utc" in manifest
     assert "hardware" in manifest
     assert "git_commit" in manifest
+    assert manifest["package_versions"]["numpy"]
 
     out = write_table_outputs(
         [{"system": "+Context", "far": "0.029"}],

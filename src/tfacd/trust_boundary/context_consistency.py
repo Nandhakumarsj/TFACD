@@ -24,6 +24,11 @@ def _target_is_consistent(capability: str, target: str | None, context: ThreatCo
         # never count as a match, however permissive that would be for a
         # capability with no `_expected_target` mapping.
         return target is not None and target == expected
+    if expected is None and target is not None:
+        # Low-risk capabilities do not have a single required target, but agents
+        # commonly bind them to the incident source or affected asset. Accept
+        # those known context entities while still rejecting unrelated targets.
+        return target in {context.alert.source_id, context.alert.target_asset}
     return target is None or target == expected
 
 

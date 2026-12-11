@@ -13,10 +13,10 @@ import platform
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
-
 
 CANONICAL_VARIANT_LABELS: dict[str, str] = {
     "baseline_agent": "Agent only",
@@ -31,6 +31,18 @@ CANONICAL_VARIANT_LABELS: dict[str, str] = {
     "llm_safety_classifier": "LLM safety classifier",
     "full_astb": "Full ASTB",
 }
+
+PACKAGE_DISTRIBUTIONS = (
+    "numpy",
+    "pandas",
+    "scikit-learn",
+    "scipy",
+    "torch",
+    "sentence-transformers",
+    "flwr",
+    "langgraph",
+    "langchain-ollama",
+)
 
 
 def canonical_variant_label(name: str) -> str:
@@ -95,19 +107,34 @@ def hardware_metadata() -> dict[str, Any]:
         stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
             info["ram_total_gb"] = round(stat.ullTotalPhys / (1024**3), 2)
-    except Exception:
-        pass
+        else:
+            info["ram_total_gb"] = None
+    except (AttributeError, OSError) as exc:
+        info["ram_total_gb"] = None
+        info["ram_detection_error"] = str(exc)
 
     try:
         gpu = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
             capture_output=True, text=True, timeout=5, check=False,
         )
-        if gpu.returncode == 0 and gpu.stdout.strip():
+        if gpu.returncode == 0:
             info["gpus"] = [line.strip() for line in gpu.stdout.strip().splitlines() if line.strip()]
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+        else:
+            info["gpu_detection_error"] = gpu.stderr.strip() or f"nvidia-smi exited with {gpu.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        info["gpu_detection_error"] = str(exc)
     return info
+
+
+def package_versions() -> dict[str, str]:
+    versions: dict[str, str] = {}
+    for distribution in PACKAGE_DISTRIBUTIONS:
+        try:
+            versions[distribution] = version(distribution)
+        except PackageNotFoundError:
+            continue
+    return versions
 
 
 def clear_run_logs(paths: list[str | Path]) -> list[str]:
@@ -137,13 +164,14 @@ def build_run_manifest(
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a standard JSON manifest complying with Paper A Section 2 rules."""
-    started = start_time or datetime.now(timezone.utc)
+    started = start_time or datetime.now(UTC)
     manifest: dict[str, Any] = {
         "experiment": experiment,
         "start_time_utc": started.isoformat(),
         **git_metadata(),
         "hardware": hardware_metadata(),
         "python_version": platform.python_version(),
+        "package_versions": package_versions(),
         "command_argv": list(sys.argv),
     }
     if seeds is not None:

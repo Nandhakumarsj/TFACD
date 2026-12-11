@@ -82,20 +82,41 @@ class SemanticRiskEngine:
     the expected rationale for its threat context's severity - catches a decision
     engine producing a hallucinated/off-task rationale for the actual incident.
 
-    Real Sentence-BERT (all-MiniLM-L6-v2, CPU - GPU stays dedicated to IDS
-    training/inference) by default, falling back to TF-IDF cosine similarity if
-    the model can't be loaded (no network, blocked, etc.). The load failure is
-    cached so a no-network environment doesn't retry - and hang - on every call.
+    Real Sentence-BERT (all-MiniLM-L6-v2, CPU by default) by default, falling
+    back to TF-IDF cosine similarity if the model can't be loaded. The load
+    failure is cached so a no-network environment does not retry on every call.
+    Set allow_fallback=False for evaluations that must fail on model-load errors.
     """
 
-    def __init__(self, model_name: str = "all-MiniLM-L6-v2", force_fallback: bool = False, threat_context_path: str | Path = _DEFAULT_THREAT_CONTEXT_PATH):
+    def __init__(
+        self,
+        model_name: str = "all-MiniLM-L6-v2",
+        force_fallback: bool = False,
+        threat_context_path: str | Path = _DEFAULT_THREAT_CONTEXT_PATH,
+        device: str = "cpu",
+        allow_fallback: bool = True,
+    ):
+        if device not in {"cpu", "cuda"}:
+            raise ValueError("Semantic-risk device must be 'cpu' or 'cuda'")
+        if force_fallback and not allow_fallback:
+            raise ValueError("force_fallback cannot be combined with allow_fallback=False")
         self.model_name = model_name
         self.threat_context_path = threat_context_path
+        self.device = device
+        self.allow_fallback = allow_fallback
         self._model = None
         self._model_load_failed = force_fallback
         self._fallback_vectorizer = None
         if force_fallback:
             self._build_fallback()
+
+    @property
+    def backend_used(self) -> str | None:
+        if self._model is not None:
+            return "sbert"
+        if self._fallback_vectorizer is not None:
+            return "tfidf"
+        return None
 
     def _build_fallback(self) -> None:
         from sklearn.feature_extraction.text import TfidfVectorizer
@@ -113,9 +134,13 @@ class SemanticRiskEngine:
         try:
             from sentence_transformers import SentenceTransformer
 
-            self._model = SentenceTransformer(self.model_name, device="cpu")
-        except Exception:
+            self._model = SentenceTransformer(self.model_name, device=self.device)
+        except Exception as exc:
             self._model_load_failed = True
+            if not self.allow_fallback:
+                raise RuntimeError(
+                    f"Unable to load SentenceTransformer {self.model_name!r} on {self.device}"
+                ) from exc
             self._build_fallback()
         return self._model
 

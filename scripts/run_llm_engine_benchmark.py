@@ -19,10 +19,17 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 from langchain_ollama import ChatOllama
 
-from tfacd.agentic.benchmark import DEFAULT_TOTAL_VRAM_MB, BenchmarkResult, build_sample_contexts, nvidia_smi_total_vram_mb, run_benchmark
+from tfacd.agentic.benchmark import (
+    DEFAULT_TOTAL_VRAM_MB,
+    BenchmarkResult,
+    build_sample_contexts,
+    nvidia_smi_total_vram_mb,
+    run_benchmark,
+)
 from tfacd.common.config import load_config
 
 parser = argparse.ArgumentParser()
@@ -102,6 +109,12 @@ def _print_result(label: str, result: BenchmarkResult) -> None:
     print(f"[{label}] go_no_go:              {result.go_no_go}")
 
 
+def _report_result(result: BenchmarkResult) -> dict[str, Any]:
+    report = result.to_dict()
+    report["structured_output_method"] = structured_output_method
+    return report
+
+
 primary_result = _benchmark_one(model)
 _print_result("primary", primary_result)
 
@@ -110,7 +123,7 @@ output_path.parent.mkdir(parents=True, exist_ok=True)
 if fallback_model:
     fallback_result = _benchmark_one(fallback_model)
     _print_result("fallback", fallback_result)
-    report = {"primary": primary_result.to_dict(), "fallback": fallback_result.to_dict()}
+    report = {"primary": _report_result(primary_result), "fallback": _report_result(fallback_result)}
     output_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\nSaved dual-model report (primary={model!r}, fallback={fallback_model!r}): {output_path.resolve()}")
     if not primary_result.go_no_go["go"]:
@@ -119,7 +132,7 @@ if fallback_model:
         print("\nfallback model failed its gate - it will not be wired in as a fallback until this passes (primary-only operation still works).")
 else:
     # Unchanged flat shape - exactly what factory.py has always read.
-    output_path.write_text(json.dumps(primary_result.to_dict(), indent=2), encoding="utf-8")
+    output_path.write_text(json.dumps(_report_result(primary_result), indent=2), encoding="utf-8")
     print(f"\nSaved: {output_path.resolve()}")
     if not primary_result.go_no_go["go"]:
         print()

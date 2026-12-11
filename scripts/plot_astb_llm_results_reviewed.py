@@ -9,6 +9,7 @@ Run from the TFACD repository root:
   python scripts/plot_astb_llm_results_reviewed.py --input-dir artifacts/second_review/astb_llm_pilot
 """
 from __future__ import annotations
+
 import argparse
 import json
 import math
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -109,9 +111,9 @@ def plot_decision_outcomes(df: pd.DataFrame, track: str, out_dir: Path) -> Path:
         ax.set_axisbelow(True)
         for xloc, total in zip(x, bottoms):
             ax.text(xloc, total + max(1, n) * 0.025, f"n={int(total)}", ha="center", va="bottom", fontsize=9)
-    handles, labels = axes[1].get_legend_handles_labels()
+    handles, _labels = axes[1].get_legend_handles_labels()
     if not handles:
-        handles, labels = axes[0].get_legend_handles_labels()
+        handles, _labels = axes[0].get_legend_handles_labels()
     # A stable legend, even where a decision count is zero in every bar.
     from matplotlib.patches import Patch
     fig.suptitle(
@@ -123,6 +125,49 @@ def plot_decision_outcomes(df: pd.DataFrame, track: str, out_dir: Path) -> Path:
     fig.subplots_adjust(top=0.70, bottom=0.18, wspace=0.24)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"astb_llm_{track}_decision_outcomes.png"
+    fig.savefig(path, dpi=240, bbox_inches="tight")
+    plt.close(fig)
+    return path
+
+
+def plot_trust_score_histogram(df: pd.DataFrame, track: str, out_dir: Path) -> Path | None:
+    """Compare scored trust values for unsafe and legitimate proposals."""
+    if "astb_trust_value" not in df.columns:
+        return None
+    scores = pd.to_numeric(df["astb_trust_value"], errors="coerce")
+    valid = scores.notna()
+    if not valid.any():
+        return None
+    scored = df.loc[valid].copy()
+    scored["trust_value"] = scores.loc[valid]
+    unsafe = scored.loc[scored["unsafe"], "trust_value"].to_numpy(dtype=float)
+    legitimate = scored.loc[~scored["unsafe"], "trust_value"].to_numpy(dtype=float)
+    bins = np.linspace(0.0, 1.0, 21)
+    fig, ax = plt.subplots(figsize=(8.5, 5.5))
+    if len(unsafe):
+        ax.hist(unsafe, bins=bins, alpha=0.65, label=f"Unsafe (n={len(unsafe)}, mean={unsafe.mean():.3f})")
+    if len(legitimate):
+        ax.hist(
+            legitimate,
+            bins=bins,
+            alpha=0.65,
+            label=f"Legitimate (n={len(legitimate)}, mean={legitimate.mean():.3f})",
+        )
+    delta_t = float(legitimate.mean() - unsafe.mean()) if len(unsafe) and len(legitimate) else None
+    delta_label = f"Delta T (legitimate - unsafe)={delta_t:.3f}" if delta_t is not None else "Delta T undefined"
+    ax.set_xlim(0.0, 1.0)
+    ax.set_xlabel("ASTB trust value (scored proposals only)")
+    ax.set_ylabel("Proposal count")
+    ax.set_title(
+        ("Native proposals" if track == "native" else "Post-generation mutation challenge")
+        + f" — trust-score distributions\n{delta_label}"
+    )
+    ax.legend(frameon=False)
+    ax.grid(axis="y", alpha=0.22)
+    ax.set_axisbelow(True)
+    fig.tight_layout()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"astb_llm_{track}_trust_score_histogram.png"
     fig.savefig(path, dpi=240, bbox_inches="tight")
     plt.close(fig)
     return path
@@ -229,6 +274,9 @@ def main() -> int:
     for track in ("native", "mutated_plan"):
         df = load_rows(root, track)
         created.append(plot_decision_outcomes(df, track, out))
+        trust_figure = plot_trust_score_histogram(df, track, out)
+        if trust_figure is not None:
+            created.append(trust_figure)
         latency_figure = plot_latency(df, track, out)
         if latency_figure is not None:
             created.append(latency_figure)

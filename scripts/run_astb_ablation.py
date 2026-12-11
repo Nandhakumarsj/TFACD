@@ -35,6 +35,7 @@ from tfacd.evaluation.reporting import (
     clear_run_logs,
     sha256_file,
 )
+from tfacd.trust_boundary.semantic_risk import SemanticRiskEngine
 
 
 def parse_args() -> argparse.Namespace:
@@ -75,6 +76,18 @@ def parse_args() -> argparse.Namespace:
         choices=("test", "calibration", "all"),
         default="test",
         help="Which split to evaluate in the ablation run (default: test).",
+    )
+    parser.add_argument(
+        "--semantic-backend",
+        choices=("tfidf", "sbert"),
+        default="tfidf",
+        help="Semantic-risk implementation (default preserves the TF-IDF fallback).",
+    )
+    parser.add_argument(
+        "--sbert-device",
+        choices=("cpu", "cuda"),
+        default="cpu",
+        help="Sentence-BERT device when --semantic-backend=sbert.",
     )
     return parser.parse_args()
 
@@ -196,6 +209,11 @@ def main() -> int:
     predictor_policy = EvaluationPolicyAdapter(predictor_cfg, policy)
     predictor_policy.validate()
     predictor_policy_hash = sha256_file(args.predictor_policy)
+    semantic_engine = SemanticRiskEngine(
+        force_fallback=args.semantic_backend == "tfidf",
+        device=args.sbert_device,
+        allow_fallback=args.semantic_backend == "tfidf",
+    )
 
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -268,6 +286,7 @@ def main() -> int:
                 specs=specs_to_run,
                 predictor_policy=predictor_policy,
                 threat_mapping=threat_mapping,
+                semantic_engine=semantic_engine,
             )
             for row in rows:
                 row["run_seed"] = seed_key
@@ -320,6 +339,9 @@ def main() -> int:
         summary_out = {
             "matrix": matrix_name,
             "evaluated_split": args.evaluate_split if args.seeds and args.calibration_fraction > 0.0 else "all",
+            "semantic_backend": semantic_engine.backend_used,
+            "semantic_model_name": semantic_engine.model_name if semantic_engine.backend_used == "sbert" else None,
+            "semantic_device": semantic_engine.device if semantic_engine.backend_used == "sbert" else None,
             "variants": variants,
             "variant_display_labels": {spec.name: canonical_variant_label(spec.name) for spec in specs},
             "variant_components": {
@@ -386,8 +408,12 @@ def main() -> int:
             __file__,
         ],
         seeds=[run["seed"] for run in runs],
-        model_name="tf-idf-fallback",
-        model_version="1.0",
+        model_name=(
+            semantic_engine.model_name
+            if semantic_engine.backend_used == "sbert"
+            else "tf-idf-fallback"
+        ),
+        model_version="1.0" if semantic_engine.backend_used == "tfidf" else None,
         start_time=started,
         extra={
             "oracle_version": str(oracle_cfg.get("oracle_version", "unversioned")),
@@ -396,9 +422,13 @@ def main() -> int:
             "predictor_policy_sha256": predictor_policy_hash,
             "prediction_thresholds": {
                 "block": predictor_policy.block_threshold,
+                "medium": predictor_policy.medium_threshold,
                 "human_review_below": predictor_policy.review_threshold,
                 "context_consistency": predictor_policy.context_consistency_threshold,
             },
+            "semantic_backend": semantic_engine.backend_used,
+            "semantic_model_name": semantic_engine.model_name if semantic_engine.backend_used == "sbert" else "tfidf",
+            "semantic_device": semantic_engine.device if semantic_engine.backend_used == "sbert" else None,
             "policy_sha256": sha256_file(policy_path),
             "threat_mapping_sha256": sha256_file(threat_mapping_path),
             "config_sha256": sha256_file(args.config),

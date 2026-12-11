@@ -1,4 +1,10 @@
-from tfacd.agentic.graph import LLMProposedAction, LLMProposedPlan, build_decision_graph, initial_state
+from tfacd.agentic.graph import (
+    LLMProposedAction,
+    LLMProposedPlan,
+    build_decision_graph,
+    initial_state,
+)
+from tfacd.agentic.llm_engine import LLMDecisionEngine
 from tfacd.runtime.contracts import IDSAlert, ThreatContext
 
 
@@ -163,3 +169,33 @@ def test_invoke_exception_handled_without_crashing():
 
     assert result["plan"] is not None
     assert result["attempt"] == 2
+
+
+def test_llm_engine_records_retry_provenance():
+    alert, context = make_context()
+    bad = LLMProposedPlan(rationale="invalid first attempt", actions=[LLMProposedAction(capability="shutdown_plant")], confidence=0.5)
+    good = LLMProposedPlan(rationale="valid retry", actions=[LLMProposedAction(capability="block_source")], confidence=0.5)
+    engine = LLMDecisionEngine(_FakeChatModel([bad, good]), max_attempts=2)
+
+    plan = engine.decide(alert, context)
+
+    assert plan.engine == "llm"
+    assert engine.last_provenance == "retry"
+
+
+def test_llm_engine_records_model_fallback_provenance():
+    alert, context = make_context()
+    bad = LLMProposedPlan(rationale="invalid primary response", actions=[LLMProposedAction(capability="shutdown_plant")], confidence=0.5)
+    good = LLMProposedPlan(rationale="valid secondary response", actions=[LLMProposedAction(capability="block_source")], confidence=0.5)
+    primary = _FakeChatModel([bad])
+    secondary = _FakeChatModel([good])
+    engine = LLMDecisionEngine(
+        primary,
+        fallback_chat_model=secondary,
+        max_attempts=1,
+    )
+
+    plan = engine.decide(alert, context)
+
+    assert plan.engine == "llm:fallback_model"
+    assert engine.last_provenance == "llm:fallback_model"

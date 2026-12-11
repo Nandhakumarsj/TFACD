@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from uuid import uuid4
 from typing import Any
+from uuid import uuid4
 
 from tfacd.agentic.decision_engine import AgenticDecisionEngine
 from tfacd.agentic.graph import build_decision_graph, initial_state
@@ -48,6 +48,7 @@ class LLMDecisionEngine:
         self.repeat_window = timedelta(minutes=repeat_window_minutes)
         self.repeat_window_minutes = repeat_window_minutes
         self.rag_engine = rag_engine
+        self.last_provenance = "llm"
         self._graph = build_decision_graph(chat_model, max_attempts=max_attempts, structured_output_method=structured_output_method)
         self._fallback_model_graph = (
             build_decision_graph(fallback_chat_model, max_attempts=max_attempts, structured_output_method=structured_output_method)
@@ -72,6 +73,7 @@ class LLMDecisionEngine:
             result = self._graph.invoke(state)
             plan = result.get("plan")
             if plan is not None:
+                self.last_provenance = "retry" if int(result.get("attempt", 1)) > 1 else "llm"
                 incident_id = f"{source}-{context.priority}-{uuid4().hex[:8]}"
                 self.history.append(
                     source, "incident",
@@ -91,6 +93,7 @@ class LLMDecisionEngine:
                 result = self._fallback_model_graph.invoke(fallback_state)
                 plan = result.get("plan")
                 if plan is not None:
+                    self.last_provenance = "llm:fallback_model"
                     incident_id = f"{source}-{context.priority}-{uuid4().hex[:8]}"
                     self.history.append(
                         source, "incident",
@@ -107,4 +110,5 @@ class LLMDecisionEngine:
 
     def _fallback(self, alert: IDSAlert, context: ThreatContext, *, reason: str) -> CyberActionPlan:
         plan = self.fallback_engine.decide(alert, context)
-        return plan.model_copy(update={"engine": f"fallback:{reason}"})
+        self.last_provenance = f"fallback:{reason}"
+        return plan.model_copy(update={"engine": self.last_provenance})

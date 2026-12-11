@@ -17,6 +17,7 @@ human_review:
   required_capabilities: [rate_limit, block_source, isolate_segment, rotate_session]
 dynamic_trust:
   block_threshold: 0.40
+  medium_threshold: 0.65
   review_threshold: 0.85
   verified_threshold: 0.85
   weights:

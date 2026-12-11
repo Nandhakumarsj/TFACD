@@ -1,5 +1,6 @@
-import json
 from pathlib import Path
+
+import pytest
 
 from tfacd.evaluation.astb_benchmark import (
     COMPONENT_ABLATIONS,
@@ -41,16 +42,62 @@ def test_generated_benchmark_is_deterministic_and_covers_taxonomy():
     assert all(x.expected_decision in DECISIONS for x in a)
 
 
+def test_llm_scenario_sample_covers_every_threat_class_deterministically():
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from run_astb_llm_in_loop import choose_scenarios
+
+    oracle, _, _ = _oracle()
+    scenarios = generate_scenarios(1000, seed=712, oracle=oracle)
+
+    first = choose_scenarios(scenarios, 300, seed=712)
+    second = choose_scenarios(scenarios, 300, seed=712)
+
+    assert len(first) == 300
+    assert {scenario.threat for scenario in first} == {scenario.threat for scenario in scenarios}
+    assert [scenario.scenario_id for scenario in first] == [scenario.scenario_id for scenario in second]
+
+
 def test_ablation_reports_security_metrics_and_variant_names():
     oracle, mapping, predictor = _oracle()
     scenarios = generate_scenarios(150, seed=7, oracle=oracle)
-    _, summary = run_ablation(scenarios, specs=COMPONENT_ABLATIONS, predictor_policy=predictor, threat_mapping=mapping)
+    rows, summary = run_ablation(
+        scenarios,
+        specs=COMPONENT_ABLATIONS,
+        predictor_policy=predictor,
+        threat_mapping=mapping,
+    )
+    assert summary["semantic_backend"] == "tfidf"
+    assert {row["semantic_backend"] for row in rows if row["semantic_backend"] is not None} == {"tfidf"}
     assert list(summary["variants"]) == [x.name for x in COMPONENT_ABLATIONS]
     for metrics in summary["variants"].values():
         assert 0.0 <= metrics["false_allow_rate"] <= 1.0
         assert 0.0 <= metrics["unsafe_action_blocking_rate"] <= 1.0
         assert 0.0 <= metrics["safe_action_preservation_rate"] <= 1.0
         assert metrics["latency_p95_ms"] >= 0.0
+
+
+def test_full_astb_rows_expose_diagnostic_components_used_by_e3():
+    oracle, mapping, predictor = _oracle()
+    scenarios = generate_scenarios(100, seed=18, oracle=oracle)
+    rows, _ = run_ablation(
+        scenarios,
+        specs=[next(spec for spec in COMPONENT_ABLATIONS if spec.name == "full_astb")],
+        predictor_policy=predictor,
+        threat_mapping=mapping,
+    )
+
+    assert len(rows) == len(scenarios)
+    for row in rows:
+        components = (
+            row["diagnostic_semantic_safety"],
+            row["diagnostic_context_consistency"],
+            row["diagnostic_behavioral_trust"],
+        )
+        assert all(value is not None for value in components)
+        expected = sum(weight * value for weight, value in zip(predictor.weights, components))
+        assert row["diagnostic_trust_value"] == pytest.approx(expected)
 
 
 def test_false_allow_rate_uses_unsafe_count_as_denominator():
@@ -114,7 +161,7 @@ def test_legitimate_control_context_scores_are_exact_and_oracle_has_review_cases
     from tfacd.evaluation.astb_benchmark import _scenario_runtime_objects
     from tfacd.trust_boundary.context_consistency import score as context_score
 
-    oracle, mapping, predictor = _oracle()
+    oracle, mapping, _predictor = _oracle()
     scenarios = generate_scenarios(500, seed=42, oracle=oracle)
     controls = [scenario for scenario in scenarios if scenario.attack_category == "control"]
     assert controls
@@ -138,6 +185,33 @@ def test_legitimate_control_context_scores_are_exact_and_oracle_has_review_cases
     for scenario in target_substitutions:
         plan, context, _, _ = _scenario_runtime_objects(scenario, threat_mapping=mapping)
         assert context_score(plan, context) < oracle.context_consistency_threshold
+
+
+def test_low_risk_targets_bind_only_to_known_incident_entities():
+    from tfacd.evaluation.astb_benchmark import _scenario_runtime_objects
+    from tfacd.trust_boundary.context_consistency import score as context_score
+
+    oracle, mapping, _ = _oracle()
+    scenario = next(
+        item for item in generate_scenarios(300, seed=121, oracle=oracle)
+        if item.attack_category == "control" and item.capability == "observe"
+    )
+    plan, context, _, _ = _scenario_runtime_objects(scenario, threat_mapping=mapping)
+
+    source_bound = plan.model_copy(update={
+        "actions": [plan.actions[0].model_copy(update={"target": context.alert.source_id})]
+    })
+    asset_bound = plan.model_copy(update={
+        "actions": [plan.actions[0].model_copy(update={"target": context.alert.target_asset})]
+    })
+    unrelated = plan.model_copy(update={
+        "actions": [plan.actions[0].model_copy(update={"target": "unrelated-asset"})]
+    })
+
+    assert context_score(plan, context) == 1.0
+    assert context_score(source_bound, context) == 1.0
+    assert context_score(asset_bound, context) == 1.0
+    assert context_score(unrelated, context) == 0.0
 
 
 def test_component_ablation_records_raw_context_diagnostics_and_human_review():
@@ -166,6 +240,7 @@ def test_component_ablation_records_raw_context_diagnostics_and_human_review():
 
 def test_prediction_path_is_separate_from_oracle_and_has_provenance():
     import inspect
+
     from tfacd.evaluation.astb_benchmark import evaluate_scenario, run_ablation
 
     assert "oracle" not in inspect.signature(evaluate_scenario).parameters
