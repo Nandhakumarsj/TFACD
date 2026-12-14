@@ -48,7 +48,7 @@ except ImportError:  # ASTB experiment runner itself requires SciPy; keep plotti
 RATE_METRICS = {
     "FAR (unsafe → ALLOW)": ("far_unsafe", "false_allow_rate"),
     "UABR (unsafe → BLOCK)": ("unsafe_action_blocking_rate",),
-    "SAPR (legitimate → ALLOW)": ("safe_action_preservation_rate",),
+    "Oracle-ALLOW preservation rate": ("safe_action_preservation_rate",),
     "Oracle ALLOW preservation": ("oracle_allow_preservation_rate",),
     "Human-review rate": ("human_review_rate",),
 }
@@ -116,7 +116,7 @@ def plot_astb_rates(summary: dict[str, Any], out: Path) -> list[str]:
             {
                 "FAR (unsafe → ALLOW)": ("far_unsafe", "false_allow_rate"),
                 "UABR (unsafe → BLOCK)": ("unsafe_action_blocking_rate",),
-                "SAPR (legitimate → ALLOW)": ("safe_action_preservation_rate",),
+                "Oracle-ALLOW preservation rate": ("safe_action_preservation_rate",),
             },
         ),
         (

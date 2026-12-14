@@ -15,7 +15,6 @@ feedback on retry instead of a single silent rejection.
 
 from __future__ import annotations
 
-import json
 from typing import Any, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -55,7 +54,15 @@ Respond only with the requested structured output."""
 # method) get their schema for free via tool/function metadata; json_mode
 # models need the shape spelled out in text instead, since `format: "json"`
 # alone only constrains "valid JSON", not "JSON matching this schema".
-_JSON_MODE_SCHEMA_SUFFIX = "\n\nRespond with ONLY a JSON object matching this schema, no other text:\n{schema}"
+_JSON_MODE_SCHEMA_SUFFIX = """
+
+Return one populated JSON object for this incident. Follow this field schema:
+- rationale is a short string explaining the evidence.
+- confidence is a number from 0 to 1.
+- actions is a nonempty array of objects. Each object has capability (a listed playbook name),
+  target (the corresponding address or null for an untargeted action), and parameters
+  (an object containing only scalar values, empty when unused).
+Use these exact field names. Return the instance alone, without definitions or Markdown."""
 
 
 def build_system_prompt(structured_output_method: str = "function_calling") -> str:
@@ -63,7 +70,7 @@ def build_system_prompt(structured_output_method: str = "function_calling") -> s
     both need the exact same prompt shape a real decision would use, not two
     copies that can drift apart."""
     if structured_output_method == "json_mode":
-        return SYSTEM_PROMPT + _JSON_MODE_SCHEMA_SUFFIX.format(schema=json.dumps(LLMProposedPlan.model_json_schema()))
+        return SYSTEM_PROMPT + _JSON_MODE_SCHEMA_SUFFIX
     return SYSTEM_PROMPT
 
 

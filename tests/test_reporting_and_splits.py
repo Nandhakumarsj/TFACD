@@ -64,9 +64,10 @@ def test_ablation_metrics_include_lar_p50_and_delta_t():
     )
     assert all(row["split"] == "test" for row in rows)
     full = summary["variants"]["full_astb"]
-    assert full["legitimate_automation_rate"] == full["non_unsafe_allow_rate"]
-    assert full["lar_numerator"] == full["sapr_numerator"]
-    assert full["lar_denominator"] == full["legitimate_count"]
+    assert full["legitimate_automation_rate"] == 1.0
+    assert full["lar_numerator"] == full["lar_denominator"]
+    assert full["lar_denominator"] + full["review_required_count"] == full["legitimate_count"]
+    assert full["review_required_auto_allowed"] == 0
     assert 0.0 <= full["latency_p50_ms"] <= full["latency_p95_ms"]
     assert full["trust_separation_delta_t"] is not None
     assert full["legitimate_trust_mean"] > full["unsafe_trust_mean"]

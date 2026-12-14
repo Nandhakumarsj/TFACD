@@ -347,7 +347,7 @@ def main() -> int:
     default_policy.validate()
     dataset_dir = Path(args.dataset_dir)
     out = Path(args.output_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=False)
 
     all_results: list[dict[str, Any]] = []
     all_sweeps: list[dict[str, Any]] = []
@@ -508,12 +508,33 @@ def main() -> int:
             [row["far_unsafe"] for row in frontier],
             marker="o", markersize=3, linewidth=1.2, label=f"Seed {seed} frontier",
         )
+    defaults = [r for r in all_sweeps if r["candidate_id"] == candidate_id(default_weights, default_thresholds)]
+    axis.scatter([r["human_review_rate"] for r in defaults], [r["far_unsafe"] for r in defaults],
+                 marker="*", color="black", s=130, label="Default", zorder=5)
     axis.set_xlabel("Calibration human-review rate")
     axis.set_ylabel("Calibration false-authorization rate (FAR)")
     axis.set_title("ASTB calibration FAR vs. review-rate Pareto frontiers")
     axis.grid(True, alpha=0.25)
     axis.legend(fontsize="small", ncol=2)
     fig.savefig(out / "far_review_frontier.png", dpi=180)
+    plt.close(fig)
+
+    grid = np.full((8, 8), np.nan)
+    for ws, wc, wb in weight_grid():
+        values = [r["far_unsafe"] for r in all_sweeps if r["weights"] == [ws, wc, wb]
+                  and math.isclose(r["thresholds"]["low"], BASE_THRESHOLDS["low"] - 0.10)]
+        if len(values) != len(args.seeds):
+            raise ValueError("Incomplete calibration grid")
+        grid[round(wb * 10) - 1, round(wc * 10) - 1] = np.mean(values) * 100
+    fig, axis = plt.subplots(figsize=(7, 6), constrained_layout=True)
+    heat = axis.imshow(grid, origin="lower", cmap="YlOrRd", vmin=0)
+    ticks = [f"{i / 10:.1f}" for i in range(1, 9)]
+    axis.set_xticks(range(8), ticks)
+    axis.set_yticks(range(8), ticks)
+    axis.set(xlabel="Context weight", ylabel="Behaviour weight",
+             title="Calibration FAR at threshold shift −0.10\nSemantic weight = 1 − context − behaviour")
+    fig.colorbar(heat, ax=axis, label="Mean FAR across seeds (%)")
+    fig.savefig(out / "far_weight_heatmap.png", dpi=180)
     plt.close(fig)
 
     manifest = build_run_manifest(
@@ -539,6 +560,7 @@ def main() -> int:
                 "sensitivity_summary.json", "sensitivity_results.csv",
                 "sensitivity_scenario_rows.csv", "calibration_sweep.csv",
                 "far_review_frontier.png",
+                "far_weight_heatmap.png",
             ],
         },
     )

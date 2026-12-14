@@ -74,19 +74,23 @@ class AdaptiveSemanticTrustBoundary:
         trust_level = self.trust_regulator.trust_level(scores.trust_value)
         autonomy_mode = self.trust_regulator.autonomy_mode(trust_level)
 
+        high_impact = capability_enforcement.requires_review(plan, self.policy)
+        if autonomy_mode != "read_only" and (high_impact or autonomy_mode == "recommendation"):
+            reason = ("high_impact_action_requires_human_review" if high_impact
+                      else "trust_requires_recommendation")
+            return self._finalize(
+                plan, session, stage_results, terminal_stage="human_review_policy", accepted=False,
+                trust_level=trust_level, autonomy_mode="recommendation", scores=scores, review_reason=reason,
+            )
+
         eligible = capability_enforcement.eligible_actions(plan, autonomy_mode, self.policy, context)
         executed_actions = capability_enforcement.enforce(plan, autonomy_mode, self.policy, self.executor, context)
-        print("autonomy_mode:", autonomy_mode)
-        print("plan actions:", [a.capability for a in plan.actions])
-        print("allowed playbooks:", context.allowed_playbooks)
-        print("eligible actions:", eligible)
-        print("executed actions:", executed_actions)
         accepted = autonomy_mode != "read_only"
         execution_status = _execution_status(eligible, executed_actions, getattr(self.executor, "mode", "simulate"))
 
         return self._finalize(
             plan, session, stage_results, terminal_stage="capability_enforcement", accepted=accepted,
-            trust_level=trust_level, autonomy_mode=autonomy_mode, scores=scores, executed_actions=executed_actions,
+            trust_level=trust_level, autonomy_mode=autonomy_mode, scores=scores, eligible_actions=eligible, executed_actions=executed_actions,
             executor_mode=getattr(self.executor, "mode", "simulate"), execution_status=execution_status,
         )
 
@@ -94,6 +98,7 @@ class AdaptiveSemanticTrustBoundary:
         self, plan: CyberActionPlan, session: SessionContext, stage_results: list[StageResult], *, terminal_stage: str, accepted: bool,
         trust_level: str | None = None, autonomy_mode: str | None = None, scores: TrustScores | None = None,
         executed_actions: list[str] | None = None, executor_mode: str | None = None,
+        eligible_actions: list[str] | None = None, review_reason: str | None = None,
         execution_status: str = "not_attempted",
     ) -> TrustDecision:
         decision = TrustDecision(
@@ -104,6 +109,7 @@ class AdaptiveSemanticTrustBoundary:
             autonomy_mode=autonomy_mode,
             scores=scores,
             stage_results=stage_results,
+            eligible_actions=eligible_actions or [], review_reason=review_reason,
             executed_actions=executed_actions or [],
             rationale=plan.rationale,
             engine=plan.engine,
@@ -119,7 +125,8 @@ class AdaptiveSemanticTrustBoundary:
                 "autonomy_mode": autonomy_mode,
                 "trust_value": scores.trust_value if scores else None,
                 "capabilities": sorted(a.capability for a in plan.actions),
-                "policy_violation": not accepted,
+                "policy_violation": not accepted and review_reason is None,
+                "review_reason": review_reason,
             }
         )
         self.history.append(session.agent_id, "trust_decision", payload)

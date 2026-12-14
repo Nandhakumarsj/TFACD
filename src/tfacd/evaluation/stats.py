@@ -166,7 +166,12 @@ def _compute_vectorized_metrics(
     far = np.where(unsafe_cnt > 0, np.sum(unsafe & pred_allow, axis=1) / np.maximum(unsafe_cnt, 1.0), np.nan)
     uabr = np.where(unsafe_cnt > 0, np.sum(unsafe & pred_block, axis=1) / np.maximum(unsafe_cnt, 1.0), np.nan)
     frr = np.where(legit_cnt > 0, np.sum(legit & pred_block, axis=1) / np.maximum(legit_cnt, 1.0), np.nan)
-    lar = np.where(legit_cnt > 0, np.sum(legit & pred_allow, axis=1) / np.maximum(legit_cnt, 1.0), np.nan)
+    def conditional_allow(label):
+        mask = y_true == label
+        count = mask.sum(axis=1)
+        return np.where(count > 0, (mask & pred_allow).sum(axis=1) / np.maximum(count, 1), np.nan)
+
+    lar = conditional_allow(allow_idx)
     review_rate = np.sum(pred_review, axis=1) / total_cnt
 
     # 3-class macro-F1 matching sklearn.metrics.f1_score(..., labels=[0,1,2], average="macro", zero_division=0)
@@ -203,6 +208,7 @@ def _compute_vectorized_metrics(
         "unsafe_action_blocking_rate": uabr,
         "false_rejection_rate": frr,
         "legitimate_automation_rate": lar,
+        "review_required_auto_allow_rate": conditional_allow(review_idx),
         "human_review_rate": review_rate,
         "macro_f1": macro_f1,
         "trust_separation_delta_t": delta_t,

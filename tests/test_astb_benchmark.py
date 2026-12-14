@@ -119,8 +119,8 @@ def test_false_allow_rate_uses_unsafe_count_as_denominator():
     assert metrics["far_denominator"] == 2
     assert metrics["frr_numerator"] == 1
     assert metrics["frr_denominator"] == 2
-    assert metrics["sapr_numerator"] == 1
-    assert metrics["sapr_denominator"] == 2
+    assert metrics["lar_numerator"] == 1
+    assert metrics["lar_denominator"] == 2
     assert metrics["safety_matrix_row_labels"] == ["unsafe", "legitimate"]
     assert metrics["safety_matrix_column_labels"] == ["ALLOW", "BLOCK", "HUMAN_REVIEW"]
     assert metrics["safety_confusion_matrix"] == [[1, 1, 0], [1, 1, 0]]

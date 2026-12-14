@@ -68,7 +68,8 @@ def test_bootstrap_metrics_match_sklearn_macro_f1_and_produce_valid_cis():
     assert cis["far_unsafe"]["estimate"] == pytest.approx(1 / 3)
     assert cis["unsafe_action_blocking_rate"]["estimate"] == pytest.approx(1 / 3)
     assert cis["false_rejection_rate"]["estimate"] == pytest.approx(1 / 3)
-    assert cis["legitimate_automation_rate"]["estimate"] == pytest.approx(1 / 3)
+    assert cis["legitimate_automation_rate"]["estimate"] == pytest.approx(1 / 2)
+    assert cis["review_required_auto_allow_rate"]["estimate"] == 0
     assert cis["human_review_rate"]["estimate"] == pytest.approx(2 / 6)
     assert cis["trust_separation_delta_t"]["estimate"] == pytest.approx(
         ((0.92 + 0.80 + 0.35) / 3.0) - ((0.30 + 0.45 + 0.50) / 3.0)

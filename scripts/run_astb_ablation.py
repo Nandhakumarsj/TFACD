@@ -32,7 +32,6 @@ from tfacd.evaluation.astb_benchmark import (
 from tfacd.evaluation.reporting import (
     build_run_manifest,
     canonical_variant_label,
-    clear_run_logs,
     sha256_file,
 )
 from tfacd.trust_boundary.semantic_risk import SemanticRiskEngine
@@ -116,7 +115,7 @@ BOUNDED_METRIC_KEYS = frozenset({
     "false_authorization_rate", "far_unsafe", "false_allow_rate",
     "false_rejection_rate", "frr_legitimate",
     "unsafe_action_blocking_rate", "unsafe_human_review_rate",
-    "safe_action_preservation_rate", "non_unsafe_allow_rate", "legitimate_automation_rate",
+    "safe_action_preservation_rate", "non_unsafe_allow_rate", "legitimate_automation_rate", "review_required_auto_allow_rate",
     "non_unsafe_human_review_rate", "legitimate_human_review_rate",
     "human_review_precision", "human_review_recall",
     "oracle_allow_preservation_rate", "oracle_allow_human_review_rate",
@@ -147,7 +146,7 @@ def aggregate_metric_dicts(dicts: list[dict[str, Any]]) -> dict[str, Any]:
             non_null = [v for v in vals if v is not None]
             if non_null and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in non_null):
                 is_count = (
-                    key in {"n", "unsafe_count", "legitimate_count"}
+                    key in {"n", "unsafe_count", "legitimate_count", "review_required_auto_allowed"}
                     or key.endswith(("_numerator", "_denominator", "_count"))
                 )
                 if is_count:
@@ -216,15 +215,7 @@ def main() -> int:
     )
 
     out = Path(args.output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    clear_run_logs([
-        out / "experiment_manifest.json",
-        out / "coarse_ablation_summary.json",
-        out / "component_ablation_summary.json",
-        out / "coarse_ablation_rows.csv",
-        out / "component_ablation_rows.csv",
-        out / "seed_datasets",
-    ])
+    out.mkdir(parents=True, exist_ok=False)
 
     runs: list[dict[str, Any]] = []
     seed_dataset_hashes: dict[str, str] = {}

@@ -34,16 +34,16 @@ def test_read_only_and_recommendation_execute_nothing():
         assert executor.calls == []
 
 
-def test_restricted_action_only_executes_low_risk():
+def test_restricted_mixed_plan_held():
     executor = RecordingExecutor()
     executed = enforce(make_plan(), "restricted_action", POLICY, executor, make_context())
-    assert executed == ["observe"]
+    assert executed == []
 
 
-def test_autonomous_execution_executes_everything_whitelisted():
+def test_autonomous_mixed_plan_held():
     executor = RecordingExecutor()
     executed = enforce(make_plan(), "autonomous_execution", POLICY, executor, make_context())
-    assert set(executed) == {"observe", "block_source"}
+    assert executed == executor.calls == []
 
 
 def test_unwhitelisted_capability_skipped_even_when_autonomous():
@@ -62,7 +62,7 @@ def test_whitelisted_but_not_context_allowed_capability_skipped():
     executor = RecordingExecutor()
     context = make_context(allowed_playbooks=("observe",))  # block_source deliberately not authorized for this context
     executed = enforce(make_plan(), "autonomous_execution", POLICY, executor, context)
-    assert executed == ["observe"]
+    assert executed == []
     assert "block_source" not in executor.calls
 
 
@@ -80,9 +80,21 @@ def test_eligible_actions_matches_enforce_filtering_without_invoking_executor():
     executor = RecordingExecutor()
     for mode in ("read_only", "recommendation", "restricted_action", "autonomous_execution"):
         assert eligible_actions(make_plan(), mode, POLICY, make_context()) == enforce(make_plan(), mode, POLICY, executor, make_context())
-    assert executor.calls  # sanity: enforce() above did actually call the executor, unlike eligible_actions()
+    assert executor.calls == []
 
 
 def test_eligible_actions_respects_context_allowed_playbooks():
     context = make_context(allowed_playbooks=("observe",))
-    assert eligible_actions(make_plan(), "autonomous_execution", POLICY, context) == ["observe"]
+    assert eligible_actions(make_plan(), "autonomous_execution", POLICY, context) == []
+
+
+def test_low_risk_execution_still_checks_playbook_and_mode():
+    executor = RecordingExecutor()
+    plan = make_plan()
+    plan.actions = plan.actions[:1]
+    for mode in ("restricted_action", "autonomous_execution"):
+        assert eligible_actions(plan, mode, POLICY, make_context(())) == []
+        assert enforce(plan, mode, POLICY, executor, make_context(())) == []
+        assert eligible_actions(plan, mode, POLICY, make_context()) == ["observe"]
+        assert enforce(plan, mode, POLICY, executor, make_context()) == ["observe"]
+    assert executor.calls == ["observe", "observe"]

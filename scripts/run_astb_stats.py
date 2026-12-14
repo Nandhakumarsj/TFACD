@@ -73,20 +73,6 @@ def _fmt_p(p: float) -> str:
     return f"{p:.4f}"
 
 
-def _fmt_or(mc: dict[str, Any]) -> str:
-    a_only = int(mc["n_a_only"])
-    b_only = int(mc["n_b_only"])
-    haldane = float(mc["odds_ratio_haldane_a_over_b"])
-    raw = mc["odds_ratio_a_over_b"]
-    if a_only == 0 and b_only == 0:
-        return "1.000 (0/0)"
-    if raw is None:
-        return f"inf [Haldane {haldane:.2f}] ({a_only}/0)"
-    if a_only == 0:
-        return f"0.000 [Haldane {haldane:.4f}] (0/{b_only})"
-    return f"{float(raw):.3f} ({a_only}/{b_only})"
-
-
 def _fmt_ci(ci: dict[str, Any], digits: int = 3) -> str:
     if ci.get("estimate") is None:
         return "—"
@@ -102,6 +88,7 @@ def main() -> int:
         default=[],
         help="Optional E2 baseline scenario-level CSV file(s) with matching (run_seed, scenario_id) rows.",
     )
+    parser.add_argument("--sample-label", default="", help="Sample scope printed on both E6 tables")
     parser.add_argument("--n-resamples", type=int, default=2000)
     parser.add_argument("--bootstrap-seed", type=int, default=42)
     parser.add_argument("--output-dir", default=None)
@@ -111,6 +98,13 @@ def main() -> int:
     ablation_dir = Path(args.ablation_dir)
     out_dir = Path(args.output_dir) if args.output_dir else ablation_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+    if (out_dir / "stats_summary.json").exists():
+        raise FileExistsError("Preserve existing statistics by choosing a new --output-dir")
+    if args.n_resamples < 1000:
+        raise ValueError("At least 1000 bootstrap resamples required")
+    for source in args.baselines_csv:
+        if not Path(source).is_file():
+            raise FileNotFoundError(source)
 
     input_csvs = [
         ablation_dir / "component_ablation_rows.csv",
@@ -126,18 +120,23 @@ def main() -> int:
     for csv_path in existing_csvs:
         loaded = load_rows_by_variant([csv_path])
         for variant, rows in loaded.items():
-            if variant not in by_variant:
-                by_variant[variant] = rows
+            if variant in by_variant and by_variant[variant] != rows:
+                raise ValueError(f"Conflicting runs supplied for {variant}")
+            by_variant[variant] = rows
 
     if "full_astb" not in by_variant:
         raise SystemExit("Expected 'full_astb' rows in ablation CSVs")
 
     ref_keys = _row_keys(by_variant["full_astb"])
     n_scenarios = len(ref_keys)
-    for variant, rows in by_variant.items():
-        if _row_keys(rows) != ref_keys:
-            raise SystemExit(f"Variant {variant!r} is not 1-to-1 aligned on (run_seed, scenario_id) with full_astb")
-
+    if len(set(ref_keys)) != n_scenarios:
+        raise ValueError("Duplicate reference scenarios")
+    for name, rows in by_variant.items():
+        if _row_keys(rows) != ref_keys or any(
+            (r["unsafe"], r["expected_decision"]) != (ref["unsafe"], ref["expected_decision"])
+            for r, ref in zip(rows, by_variant["full_astb"])
+        ):
+            raise ValueError(f"Unmatched scenarios or labels for {name}")
     rng = np.random.default_rng(args.bootstrap_seed)
     shared_indices = rng.integers(0, n_scenarios, size=(args.n_resamples, n_scenarios), dtype=np.int32)
 
@@ -220,6 +219,7 @@ def main() -> int:
             start_time=started,
             extra={
                 "ablation_dir": str(ablation_dir),
+                "sample_label": args.sample_label,
                 "input_csv_hashes": {str(p): sha256_file(p) for p in existing_csvs},
                 "n_scenarios": n_scenarios,
                 "n_unsafe": comparisons[0]["n_unsafe"] if comparisons else 0,
@@ -244,25 +244,26 @@ def main() -> int:
         pair_rows.append({
             "comparison": comp["comparison"],
             "delta_far_ci": _fmt_ci(dfar, digits=3),
-            "odds_ratio": _fmt_or(mc),
+            "discordant": f"{mc['n_a_only']}/{mc['n_b_only']}",
             "mcnemar_p": _fmt_p(float(mc["p_value"])),
             "holm_p": _fmt_p(float(comp["holm_adjusted_p"])),
             "sig": "Yes" if comp["significant_at_0_05"] else "No",
         })
 
+    scope = f"{args.sample_label}. " if args.sample_label else ""
     tables_dir = out_dir / "tables"
     write_table_outputs(
         pair_rows,
         [
             ("comparison", "Comparison"),
             ("delta_far_ci", "Delta FAR [95% CI]"),
-            ("odds_ratio", "Odds ratio (a_only/b_only)"),
+            ("discordant", "Unsafe ALLOW (A only/B only)"),
             ("mcnemar_p", "McNemar p"),
             ("holm_p", "Holm-adjusted p"),
             ("sig", "p_Holm < 0.05"),
         ],
         output_stem=tables_dir / "table_e6_pairwise_tests",
-        caption=(
+        caption=scope + (
             f"Paired per-scenario McNemar tests and Holm-Bonferroni corrected p-values "
             f"(N={n_scenarios} scenarios, n_unsafe={comparisons[0]['n_unsafe'] if comparisons else 0}, "
             f"{args.n_resamples} bootstrap resamples)."
@@ -278,11 +279,15 @@ def main() -> int:
         if label in seen_labels:
             continue
         seen_labels.add(label)
+        required = [r for r in by_variant[variant] if r["expected_decision"] == "HUMAN_REVIEW"]
+        bypassed = sum(r["predicted_decision"] == "ALLOW" for r in required)
         boot_rows.append({
+            "bypass_count": f"{bypassed}/{len(required)}" if required else "undefined",
             "system": label,
             "far": _fmt_ci(metrics["far_unsafe"]),
             "uabr": _fmt_ci(metrics["unsafe_action_blocking_rate"]),
             "frr": _fmt_ci(metrics["false_rejection_rate"]),
+            "bypass": _fmt_ci(metrics["review_required_auto_allow_rate"]),
             "lar": _fmt_ci(metrics["legitimate_automation_rate"]),
             "review_rate": _fmt_ci(metrics["human_review_rate"]),
             "macro_f1": _fmt_ci(metrics["macro_f1"]),
@@ -298,7 +303,9 @@ def main() -> int:
             ("far", "FAR [95% CI]"),
             ("uabr", "UABR [95% CI]"),
             ("frr", "FRR [95% CI]"),
-            ("lar", "LAR [95% CI]"),
+            ("lar", "Oracle-ALLOW LAR [95% CI]"),
+            ("bypass_count", "Review-required auto-allowed"),
+            ("bypass", "Review-required auto-allow rate [95% CI]"),
             ("review_rate", "Review rate [95% CI]"),
             ("macro_f1", "Macro-F1 [95% CI]"),
             ("delta_t", "Delta T [95% CI]"),
@@ -306,7 +313,7 @@ def main() -> int:
             ("p95_ms", "p95 ms [95% CI]"),
         ],
         output_stem=tables_dir / "table_e6_bootstrap_metrics",
-        caption=(
+        caption=scope + (
             f"All Section 3 metrics with 95% scenario-level bootstrap CIs ({args.n_resamples} resamples over N={n_scenarios} scenarios)."
         ),
         label="tab:e6_bootstrap",
@@ -319,7 +326,7 @@ def main() -> int:
     for row in pair_rows:
         print(
             f"{row['comparison']:<34} dFAR={row['delta_far_ci']:<24} "
-            f"OR={row['odds_ratio']:<28} p={row['mcnemar_p']:<10} p_Holm={row['holm_p']:<10} sig={row['sig']}"
+            f"discordant={row['discordant']:<28} p={row['mcnemar_p']:<10} p_Holm={row['holm_p']:<10} sig={row['sig']}"
         )
     return 0
 

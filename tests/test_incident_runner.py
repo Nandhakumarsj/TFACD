@@ -48,7 +48,9 @@ def test_run_incident_produces_a_finalized_decision_through_the_real_pipeline(tm
 
     assert context.alert.attack_type == "Port_Scanning"
     assert decision.incident_id  # a real plan/decision was produced, not a stub
-    assert decision.terminal_stage in ("preprocessing", "deterministic_controls", "capability_enforcement")
+    assert decision.terminal_stage in ("preprocessing", "deterministic_controls", "capability_enforcement", "human_review_policy")
+    if decision.terminal_stage == "human_review_policy":
+        assert decision.review_reason and not decision.executed_actions
 
 
 def test_run_incident_uses_a_fresh_nonce_each_call_so_repeated_incidents_are_never_replay_rejected(tmp_path):

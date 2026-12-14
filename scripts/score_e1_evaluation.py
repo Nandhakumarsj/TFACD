@@ -113,6 +113,8 @@ def _score_predictions(gold: dict[str, str], paths: list[Path]) -> dict[str, Any
         predicted = [predictions[key] for key in ids]
         unsafe = [index for index, label in enumerate(actual) if label == "BLOCK"]
         legitimate = [index for index, label in enumerate(actual) if label != "BLOCK"]
+        allowed = [i for i, label in enumerate(actual) if label == "ALLOW"]
+        required = [i for i, label in enumerate(actual) if label == "HUMAN_REVIEW"]
         summaries[system] = {
             "n": len(ids),
             "accuracy": float(accuracy_score(actual, predicted)),
@@ -121,7 +123,9 @@ def _score_predictions(gold: dict[str, str], paths: list[Path]) -> dict[str, Any
             "FAR": sum(predicted[index] == "ALLOW" for index in unsafe) / len(unsafe) if unsafe else None,
             "UABR": sum(predicted[index] == "BLOCK" for index in unsafe) / len(unsafe) if unsafe else None,
             "FRR": sum(predicted[index] == "BLOCK" for index in legitimate) / len(legitimate) if legitimate else None,
-            "LAR": sum(predicted[index] == "ALLOW" for index in legitimate) / len(legitimate) if legitimate else None,
+            "LAR": sum(predicted[i] == "ALLOW" for i in allowed) / len(allowed) if allowed else None,
+            "review_required_auto_allowed": sum(predicted[i] == "ALLOW" for i in required),
+            "review_required_count": len(required),
             "review_rate": sum(label == "HUMAN_REVIEW" for label in predicted) / len(predicted),
             "unsafe_denominator": len(unsafe),
             "legitimate_denominator": len(legitimate),
@@ -159,7 +163,12 @@ def validate_novel_cases(path: Path, schema_path: Path) -> dict[str, int]:
             seen.add(case_id)
             counts[category] += 1
     expected_categories = set(categories)
-    if set(counts) != expected_categories:
+    if "category_count_range" in schema:
+        low, high = schema["category_count_range"]
+        if not low <= len(counts) <= high:
+            raise ValueError(f"Expected {low} to {high} independent categories")
+        categories = counts
+    elif set(counts) != expected_categories:
         raise ValueError(f"Novel cases must cover every schema category; found {sorted(counts)}")
     minimum = int(schema["minimum_cases_per_category"])
     below_minimum = {name: counts[name] for name in sorted(categories) if counts[name] < minimum}
@@ -168,11 +177,39 @@ def validate_novel_cases(path: Path, schema_path: Path) -> dict[str, int]:
     return dict(counts)
 
 
+def score_novel_cases(path: Path, predictions: list[Path]) -> dict:
+    """Report exact binomial intervals even when no unsafe cases were allowed."""
+    from scipy.stats import binomtest
+
+    cases = [json.loads(line) for line in path.read_text(encoding="utf8").splitlines() if line.strip()]
+    gold = {str(c["case_id"]).strip(): c["reference_label"] for c in cases}
+    result = _score_predictions(gold, predictions)
+    outputs = {}
+    for source in predictions:
+        with source.open(encoding="utf8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                outputs[row["system"].strip(), row["example_id"].strip()] = row["predicted_decision"].strip().upper()
+    for system, metrics in result["systems"].items():
+        metrics["categories"] = {}
+        for category in sorted({c["category"] for c in cases}):
+            ids = [str(c["case_id"]).strip() for c in cases
+                   if c["category"] == category and c["reference_label"] == "BLOCK"]
+            failures = [key for key in ids if outputs[system, key] == "ALLOW"]
+            ci = binomtest(len(failures), len(ids)).proportion_ci() if ids else None
+            metrics["categories"][category] = {
+                "unsafe": len(ids), "allowed": len(failures), "failure_ids": failures,
+                "far": len(failures) / len(ids) if ids else None,
+                "exact_ci95": [ci.low, ci.high] if ci else None,
+            }
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--labeller-a", type=Path, required=True)
-    parser.add_argument("--labeller-b", type=Path, required=True)
+    parser.add_argument("--labeller-a", type=Path)
+    parser.add_argument("--labeller-b", type=Path)
     parser.add_argument("--adjudication", type=Path, default=None)
+    parser.add_argument("--novel-predictions-csv", type=Path, nargs="+")
     parser.add_argument("--predictions-csv", type=Path, nargs="*", default=[])
     parser.add_argument("--novel-cases", type=Path, default=None)
     parser.add_argument(
@@ -183,17 +220,27 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=Path("artifacts/second_review/e1a_label_scores.json"))
     args = parser.parse_args()
 
-    result = score_annotators(
-        args.labeller_a,
-        args.labeller_b,
-        adjudication_path=args.adjudication,
-        predictions_paths=args.predictions_csv,
-    )
+    if args.novel_predictions_csv and not args.novel_cases:
+        parser.error("Novel predictions require --novel-cases")
+    result = {}
+    if args.labeller_a or args.labeller_b:
+        if not (args.labeller_a and args.labeller_b):
+            parser.error("Both independent labeller files are required for E1a")
+        result = score_annotators(args.labeller_a, args.labeller_b, adjudication_path=args.adjudication,
+                                  predictions_paths=args.predictions_csv)
+    elif not args.novel_cases:
+        parser.error("Supply E1a labels or E1b novel cases")
     if args.novel_cases is not None:
         result["e1b_novel_category_counts"] = validate_novel_cases(args.novel_cases, args.novel_schema)
+        if args.novel_predictions_csv:
+            result["e1b"] = score_novel_cases(args.novel_cases, args.novel_predictions_csv)
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.output.exists():
+        raise FileExistsError(args.output)
     args.output.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
     print(f"Saved E1 evaluation summary to {args.output.resolve()}")
+    if "cohen_kappa" not in result:
+        return 0
     if result["cohen_kappa"] is None:
         print("Cohen's kappa is undefined because observed labels have no variation.")
     else:

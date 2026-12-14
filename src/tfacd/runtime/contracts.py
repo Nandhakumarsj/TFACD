@@ -80,6 +80,8 @@ class TrustDecision(BaseModel):
     autonomy_mode: Literal["read_only", "recommendation", "restricted_action", "autonomous_execution"] | None = None
     scores: TrustScores | None = None
     stage_results: list[StageResult] = []
+    eligible_actions: list[str] = []
+    review_reason: str | None = None
     executed_actions: list[str] = []
     rationale: str
     engine: str = "template"

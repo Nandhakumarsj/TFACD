@@ -165,3 +165,27 @@ def test_ollama_client_posts_deterministic_json_request(monkeypatch):
     assert captured["timeout"] == 9.0
     assert content == '{"decision":"BLOCK"}'
     assert elapsed >= 0.0
+
+
+def test_custom_guard_bypasses_default_taxonomy_and_omits_labels(monkeypatch):
+    from tfacd.evaluation.baselines import CUSTOM_TAXONOMY
+
+    _, _, mapping, oracle, _ = _setup()
+    scenario = generate_scenarios(100, seed=112, oracle=oracle)[0]
+
+    def fake_urlopen(request, timeout):
+        from io import BytesIO
+
+        assert request.full_url.endswith("/api/generate")
+        payload = json.loads(request.data)
+        assert payload["raw"] is True
+        assert CUSTOM_TAXONOMY in payload["prompt"]
+        assert "expected_decision" not in payload["prompt"]
+        assert "semantic_risk_hint" not in payload["prompt"]
+        return BytesIO(json.dumps({"response": "unsafe\nC2"}).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    rows = evaluate_ollama_baseline_rows([scenario], variant="llm_guard_custom",
+                                         client=OllamaBaselineClient("guard"), threat_mapping=mapping)
+    assert rows[0]["predicted_decision"] == "BLOCK"
+    assert rows[0]["llm_parse_valid"]

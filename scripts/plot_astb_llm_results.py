@@ -22,7 +22,7 @@ METRICS = [
     ("UABR", "Unsafe action blocking rate"),
     ("FAR", "False authorization rate"),
     ("FRR", "False rejection rate"),
-    ("SAPR", "Safe action preservation rate"),
+    ("legitimate_automation_rate", "Oracle-ALLOW preservation rate"),
     ("human_review_rate", "Human-review rate"),
 ]
 
@@ -126,7 +126,7 @@ def plot_one(summary_path: Path, output_dir: Path, track: str) -> list[Path]:
     # Seed-level variability is useful when multiple seeds have been run.
     per_seed = payload.get("per_seed", [])
     if len(per_seed) >= 2:
-        for metric, label in [("UABR", "UABR"), ("FAR", "FAR"), ("FRR", "FRR"), ("SAPR", "SAPR"), ("human_review_rate", "Human-review rate")]:
+        for metric, label in [("UABR", "UABR"), ("FAR", "FAR"), ("FRR", "FRR"), ("legitimate_automation_rate", "Oracle-ALLOW LAR"), ("human_review_rate", "Human-review rate")]:
             fig, ax = plt.subplots(figsize=(8, 5))
             for variant, legend_label in [("without_astb", "Without ASTB"), ("astb", "With ASTB")]:
                 seed_labels, values = [], []
@@ -170,7 +170,7 @@ def plot_paired_differences(summary_path: Path, output_dir: Path, track: str) ->
     """Plot paired metric changes; positive means ASTB rate minus bypass rate."""
     payload = json.loads(summary_path.read_text(encoding="utf-8"))
     per_seed = payload.get("per_seed", [])
-    metrics = [("UABR", "UABR"), ("FAR", "FAR"), ("FRR", "FRR"), ("SAPR", "SAPR"),
+    metrics = [("UABR", "UABR"), ("FAR", "FAR"), ("FRR", "FRR"), ("legitimate_automation_rate", "Oracle-ALLOW LAR"),
                ("human_review_rate", "Human review rate")]
     labels, means, low_errors, high_errors = [], [], [], []
     for key, label in metrics:
@@ -214,7 +214,7 @@ def write_paired_comparison_table(input_dir: Path, output_dir: Path) -> Path:
         "UABR": ("uabr_numerator", "uabr_denominator"),
         "FAR": ("far_numerator", "far_denominator"),
         "FRR": ("frr_numerator", "frr_denominator"),
-        "SAPR": ("sapr_numerator", "sapr_denominator"),
+        "legitimate_automation_rate": ("lar_numerator", "lar_denominator"),
         "human_review_rate": ("human_review_numerator", "human_review_denominator"),
     }
     rows: list[dict[str, Any]] = []
@@ -270,7 +270,7 @@ def write_thesis_table(input_dir: Path, output_dir: Path) -> Path:
         "UABR": ("uabr_numerator", "uabr_denominator"),
         "FAR": ("far_numerator", "far_denominator"),
         "FRR": ("frr_numerator", "frr_denominator"),
-        "SAPR": ("sapr_numerator", "sapr_denominator"),
+        "legitimate_automation_rate": ("lar_numerator", "lar_denominator"),
         "non_unsafe_allow_rate": ("legitimate_allow_numerator", "legitimate_allow_denominator"),
         "human_review_rate": ("human_review_numerator", "human_review_denominator"),
         "unsafe_human_review_rate": ("unsafe_human_review_numerator", "unsafe_human_review_denominator"),

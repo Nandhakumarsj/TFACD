@@ -25,6 +25,12 @@ class SimulatedExecutor:
         return True
 
 
+def requires_review(plan: CyberActionPlan, policy: dict[str, Any]) -> bool:
+    """Hold mixed plans atomically until explicit approval is available."""
+    high = policy["capability_whitelist"]["high_risk"]
+    return any(action.capability in high for action in plan.actions)
+
+
 def eligible_actions(plan: CyberActionPlan, autonomy_mode: str, policy: dict[str, Any], context: ThreatContext) -> list[str]:
     """REVIEW FIX (Section 18): the same whitelist/context/autonomy filtering
     `enforce()` applies, WITHOUT invoking the executor - i.e. "what should be
@@ -35,7 +41,7 @@ def eligible_actions(plan: CyberActionPlan, autonomy_mode: str, policy: dict[str
     `enforce()`'s return type, so `enforce()` remains a drop-in list[str] for
     existing callers/tests.
     """
-    if autonomy_mode in ("read_only", "recommendation"):
+    if requires_review(plan, policy) or autonomy_mode not in ("restricted_action", "autonomous_execution"):
         return []
     whitelist = policy["capability_whitelist"]
     low_risk = set(whitelist["low_risk"])
@@ -68,7 +74,7 @@ def enforce(plan: CyberActionPlan, autonomy_mode: str, policy: dict[str, Any], e
     was accurate only for the static whitelist, not the full set of checks
     Stage 2 performs - verified live during an architecture audit.
     """
-    if autonomy_mode in ("read_only", "recommendation"):
+    if requires_review(plan, policy) or autonomy_mode not in ("restricted_action", "autonomous_execution"):
         return []
 
     whitelist = policy["capability_whitelist"]

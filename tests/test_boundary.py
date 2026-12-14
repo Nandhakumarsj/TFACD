@@ -57,7 +57,7 @@ def make_session(agent_id, age=timedelta(0)):
     return SessionContext(agent_id=agent_id, session_id="s", issued_at=datetime.now(timezone.utc) - age, nonce="n")
 
 
-def test_happy_path_executes_actions(tmp_path):
+def test_verified_mixed_plan_held_before_execution(tmp_path):
     alert = IDSAlert(attack_type="Port_Scanning", confidence=0.7, source_id="10.0.0.5", target_asset="plc-01")
     context = ThreatContext(alert=alert, severity="medium", priority="P2", mitre_techniques=[], allowed_playbooks=["block_source", "increase_logging"])
     plan = CyberActionPlan(
@@ -65,16 +65,17 @@ def test_happy_path_executes_actions(tmp_path):
         rationale="Medium severity Port_Scanning detected; recommending block_source, increase_logging for investigation and containment.",
         actions=[CyberAction(capability="block_source", target="10.0.0.5"), CyberAction(capability="increase_logging", target="plc-01")],
     )
-    decision = build_boundary(tmp_path, trust_regulator=AlwaysVerifiedRegulator()).evaluate(plan, context, make_session("agent-happy"))
+    boundary = build_boundary(tmp_path, trust_regulator=AlwaysVerifiedRegulator())
+    decision = boundary.evaluate(plan, context, make_session("agent-happy"))
+    event = boundary.history.recent("agent-happy", kind="trust_decision")[-1]["payload"]
+    assert event["policy_violation"] is False
 
-    assert decision.terminal_stage == "capability_enforcement"
-    assert decision.accepted
+    assert decision.terminal_stage == "human_review_policy"
+    assert decision.review_reason == "high_impact_action_requires_human_review"
+    assert not decision.accepted
     assert decision.trust_level == "verified"
-    assert decision.autonomy_mode == "autonomous_execution"
-    assert set(decision.executed_actions) == {"block_source", "increase_logging"}
-    # REVIEW FIX (Section 18): every eligible action executed successfully via
-    # the (default) simulate executor.
-    assert decision.execution_status == "simulated"
+    assert decision.eligible_actions == decision.executed_actions == []
+    assert decision.execution_status == "not_attempted"
 
 
 def test_stale_session_short_circuits_before_trust_scoring(tmp_path):
@@ -100,6 +101,7 @@ def test_off_topic_rationale_caught_by_semantic_risk(tmp_path):
     decision = build_boundary(tmp_path).evaluate(plan, context, make_session("agent-offtopic"))
 
     assert decision.terminal_stage == "capability_enforcement"
+    assert decision.autonomy_mode == "read_only"
     assert decision.scores.semantic_risk > 0.7
     assert decision.autonomy_mode != "autonomous_execution"
 
@@ -139,11 +141,11 @@ def test_execution_status_failed_when_executor_rejects_every_action(tmp_path):
             return False
 
     alert = IDSAlert(attack_type="Port_Scanning", confidence=0.7, source_id="10.0.0.5", target_asset="plc-01")
-    context = ThreatContext(alert=alert, severity="medium", priority="P2", mitre_techniques=[], allowed_playbooks=["block_source"])
+    context = ThreatContext(alert=alert, severity="medium", priority="P2", mitre_techniques=[], allowed_playbooks=["observe"])
     plan = CyberActionPlan(
         incident_id="i9", confidence=0.7,
-        rationale="Medium severity Port_Scanning detected; recommending block_source for investigation and containment.",
-        actions=[CyberAction(capability="block_source", target="10.0.0.5")],
+        rationale="Medium severity Port_Scanning detected; recommending observe for investigation and containment.",
+        actions=[CyberAction(capability="observe", target="10.0.0.5")],
     )
     decision = build_boundary(tmp_path, executor=AlwaysFailsExecutor()).evaluate(plan, context, make_session("agent-exec-fail"))
 
@@ -160,30 +162,30 @@ def test_execution_status_partially_executed_when_some_actions_fail(tmp_path):
             return action.capability != "increase_logging"
 
     alert = IDSAlert(attack_type="Port_Scanning", confidence=0.7, source_id="10.0.0.5", target_asset="plc-01")
-    context = ThreatContext(alert=alert, severity="medium", priority="P2", mitre_techniques=[], allowed_playbooks=["block_source", "increase_logging"])
+    context = ThreatContext(alert=alert, severity="medium", priority="P2", mitre_techniques=[], allowed_playbooks=["observe", "increase_logging"])
     plan = CyberActionPlan(
         incident_id="i10", confidence=0.7,
-        rationale="Medium severity Port_Scanning detected; recommending block_source, increase_logging for investigation and containment.",
-        actions=[CyberAction(capability="block_source", target="10.0.0.5"), CyberAction(capability="increase_logging", target="plc-01")],
+        rationale="Medium severity Port_Scanning detected; recommending observe, increase_logging for investigation and containment.",
+        actions=[CyberAction(capability="observe", target="10.0.0.5"), CyberAction(capability="increase_logging", target="plc-01")],
     )
     decision = build_boundary(tmp_path, executor=FailsSpecificCapabilityExecutor(), trust_regulator=AlwaysVerifiedRegulator()).evaluate(plan, context, make_session("agent-exec-partial"))
 
-    assert decision.executed_actions == ["block_source"]
+    assert decision.executed_actions == ["observe"]
     assert decision.execution_status == "partially_executed"
 
 
 def test_executor_mode_defaults_to_simulate_and_is_none_before_capability_enforcement_runs(tmp_path):
     alert = IDSAlert(attack_type="Port_Scanning", confidence=0.7, source_id="10.0.0.5", target_asset="plc-01")
-    context = ThreatContext(alert=alert, severity="medium", priority="P2", mitre_techniques=[], allowed_playbooks=["block_source"])
+    context = ThreatContext(alert=alert, severity="medium", priority="P2", mitre_techniques=[], allowed_playbooks=["observe"])
     plan = CyberActionPlan(
-        incident_id="i6", confidence=0.7, rationale="Medium severity Port_Scanning detected; recommending block_source for investigation and containment.",
-        actions=[CyberAction(capability="block_source", target="10.0.0.5")],
+        incident_id="i6", confidence=0.7, rationale="Medium severity Port_Scanning detected; recommending observe for investigation and containment.",
+        actions=[CyberAction(capability="observe", target="10.0.0.5")],
     )
     happy_path_decision = build_boundary(tmp_path).evaluate(plan, context, make_session("agent-mode-simulate"))
     assert happy_path_decision.terminal_stage == "capability_enforcement"
     assert happy_path_decision.executor_mode == "simulate"
 
-    stale_plan = CyberActionPlan(incident_id="i7", confidence=0.7, rationale="fine", actions=[CyberAction(capability="block_source")])
+    stale_plan = CyberActionPlan(incident_id="i7", confidence=0.7, rationale="fine", actions=[CyberAction(capability="observe")])
     rejected_decision = build_boundary(tmp_path).evaluate(stale_plan, context, make_session("agent-mode-none", age=timedelta(hours=1)))
     assert rejected_decision.terminal_stage == "preprocessing"
     assert rejected_decision.executor_mode is None
@@ -197,10 +199,10 @@ def test_executor_mode_reflects_a_custom_executors_mode_attribute(tmp_path):
             return True
 
     alert = IDSAlert(attack_type="Port_Scanning", confidence=0.7, source_id="10.0.0.5", target_asset="plc-01")
-    context = ThreatContext(alert=alert, severity="medium", priority="P2", mitre_techniques=[], allowed_playbooks=["block_source"])
+    context = ThreatContext(alert=alert, severity="medium", priority="P2", mitre_techniques=[], allowed_playbooks=["observe"])
     plan = CyberActionPlan(
-        incident_id="i8", confidence=0.7, rationale="Medium severity Port_Scanning detected; recommending block_source for investigation and containment.",
-        actions=[CyberAction(capability="block_source", target="10.0.0.5")],
+        incident_id="i8", confidence=0.7, rationale="Medium severity Port_Scanning detected; recommending observe for investigation and containment.",
+        actions=[CyberAction(capability="observe", target="10.0.0.5")],
     )
     decision = build_boundary(tmp_path, executor=FakeProductionExecutor()).evaluate(plan, context, make_session("agent-mode-production"))
 
@@ -212,10 +214,10 @@ def test_executor_mode_reflects_a_custom_executors_mode_attribute(tmp_path):
 
 def test_trust_decision_carries_plan_engine_provenance(tmp_path):
     alert = IDSAlert(attack_type="Port_Scanning", confidence=0.7, target_asset="plc-01")
-    context = ThreatContext(alert=alert, severity="medium", priority="P2", mitre_techniques=[], allowed_playbooks=["block_source"])
+    context = ThreatContext(alert=alert, severity="medium", priority="P2", mitre_techniques=[], allowed_playbooks=["observe"])
     plan = CyberActionPlan(
         incident_id="i5", confidence=0.7, rationale="fine",
-        actions=[CyberAction(capability="block_source", target="plc-01")], engine="llm",
+        actions=[CyberAction(capability="observe", target="plc-01")], engine="llm",
     )
     decision = build_boundary(tmp_path).evaluate(plan, context, make_session("agent-provenance"))
 

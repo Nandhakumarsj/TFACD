@@ -103,6 +103,13 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def _summary(directory: Path) -> dict:
+    from tfacd.evaluation.reporting import refresh_authorization_metrics
+
+    return refresh_authorization_metrics(_read_json(directory / "component_ablation_summary.json"),
+                                         directory / "component_ablation_rows.csv")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tfidf-dir", default="artifacts/second_review/astb_five_seed_tfidf")
@@ -116,15 +123,15 @@ def main() -> int:
     cuda_dir = Path(args.cuda_dir)
     result = compare_runs(
         _read_json(tfidf_dir / "experiment_manifest.json"),
-        _read_json(tfidf_dir / "component_ablation_summary.json"),
+        _summary(tfidf_dir),
         _read_json(cpu_dir / "experiment_manifest.json"),
-        _read_json(cpu_dir / "component_ablation_summary.json"),
+        _summary(cpu_dir),
         _read_json(cuda_dir / "experiment_manifest.json"),
-        _read_json(cuda_dir / "component_ablation_summary.json"),
+        _summary(cuda_dir),
     )
 
     out = Path(args.output_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=False)
     (out / "semantic_backend_comparison.json").write_text(
         json.dumps(result, indent=2, sort_keys=True), encoding="utf-8"
     )

@@ -4,6 +4,8 @@
 
 This repository starts with the **training plane** and leaves stable interfaces for the runtime plane.
 
+See [Phase I submission results and reproduction notes](docs/ASTB_Submission_Results.md) for the updated authorization rule, metric definitions and new output locations.
+
 ## Architecture posture
 
 This project intentionally distinguishes between two phases:
@@ -319,7 +321,7 @@ The P4000 and P5000 are the same Pascal generation (no tensor cores either way) 
 - **The `engine` field is provenance, not a security control.** Every `CyberActionPlan` and `TrustDecision` carries `engine` (`"template"`, `"llm"`, or `"fallback:<reason>"`), so the audit log distinguishes an LLM-authored decision from one the fallback produced. It is unsigned metadata - a workflow/audit aid, not tamper protection.
 - **The LLM can only ever narrow, never widen.** It selects from `context.allowed_playbooks` and nothing else; `trust_boundary/deterministic_controls.py` re-checks that independently, and `capability_enforcement.py` re-checks the whitelist again immediately before execution. If the model proposes an unlisted capability, the graph retries with the error, then falls back to the deterministic engine - so a plan that leaves this engine is never less constrained than one the template engine would have produced. Note the corollary: a playbook the model declines to propose can never execute later, even at high trust.
 - **Qwen3's context is 32K natively**, not 128K - 128K requires YaRN extension, which Qwen's own documentation advises against enabling unless genuinely needed.
-- RAG over a security corpus and the "with-vs-without ASTB" comparison experiment are **not implemented** and are deliberately out of scope for this pass.
+- E4 compares each simulated decision against an idealized bypass that allows every proposal. Its controlled note provider does not establish performance on a live retrieval system.
 
 ## Analyst feedback loop: labeling trust decisions (optional, not the default path)
 

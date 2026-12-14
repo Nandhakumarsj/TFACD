@@ -26,7 +26,7 @@ from tfacd.evaluation.baselines import (
     evaluate_ollama_baseline_rows,
     evaluate_policy_only_scenario,
 )
-from tfacd.evaluation.reporting import build_run_manifest, clear_run_logs, sha256_file
+from tfacd.evaluation.reporting import build_run_manifest, sha256_file
 
 
 def parse_args() -> argparse.Namespace:
@@ -48,6 +48,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--safety-model", default="llama-guard3:8b")
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--timeout-seconds", type=float, default=60.0)
+    parser.add_argument("--match-dir", type=Path, help="Require identical frozen ablation input hashes")
+    parser.add_argument("--resume", action="store_true", help="Resume only an identical unfinished run")
     return parser.parse_args()
 
 
@@ -106,14 +108,35 @@ def main() -> int:
         ),
     }
 
+    clients["llm_guard_custom"] = clients["llm_safety_classifier"]
     out = Path(args.output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    clear_run_logs([
-        out / "experiment_manifest.json",
-        out / "baseline_ablation_summary.json",
-        out / "baseline_ablation_rows.csv",
-        out / "seed_datasets",
-    ])
+    import ollama
+
+    server = ollama.Client(host=base_url)
+    def model_ids():
+        installed = {m.model: m.digest for m in server.list().models}
+        return {model: installed[model] for model in (args.self_check_model, args.safety_model)}
+
+    frozen = json.loads((args.match_dir / "experiment_manifest.json").read_text()) if args.match_dir else None
+    inputs = [Path(p) for p in (args.config, args.oracle, args.predictor_policy, trust_policy_path, threat_mapping_path)]
+    inputs.extend(Path("src/tfacd").rglob("*.py"))
+    inputs.append(Path(__file__))
+    identity = {
+        "arguments": {k: str(v) for k, v in vars(args).items() if k != "resume"},
+        "model_digests": model_ids(),
+        "hashes": {str(p): sha256_file(p) for p in inputs},
+    }
+    state = out / "run_identity.json"
+    if args.resume:
+        previous = json.loads(state.read_text())
+        started = datetime.fromisoformat(previous.pop("started"))
+        if previous != identity or (out / "experiment_manifest.json").exists():
+            raise ValueError("Cannot resume a completed or changed experiment")
+    else:
+        out.mkdir(parents=True, exist_ok=False)
+        state.write_text(json.dumps(dict(identity, started=started.isoformat()), indent=2))
+    checkpoints = out / "checkpoints"
+    checkpoints.mkdir(exist_ok=True)
 
     all_rows: list[dict[str, Any]] = []
     per_seed: list[dict[str, Any]] = []
@@ -121,7 +144,7 @@ def main() -> int:
     calibration_dataset_hashes: dict[str, str] = {}
 
     for seed in args.seeds:
-        generated = generate_scenarios(args.count, seed=seed, oracle=oracle)
+        generated = generate_scenarios(args.count, seed=seed, oracle=oracle, oracle_sha256=sha256_file(args.oracle))
         calibration, test = split_scenarios(
             generated, calibration_fraction=args.calibration_fraction, seed=seed
         )
@@ -134,6 +157,9 @@ def main() -> int:
         _write_jsonl(test_path, test)
         calibration_dataset_hashes[str(seed)] = sha256_file(calibration_path)
         test_dataset_hashes[str(seed)] = sha256_file(test_path)
+        if frozen and (test_dataset_hashes[str(seed)] != frozen["test_dataset_sha256"][str(seed)]
+                       or calibration_dataset_hashes[str(seed)] != frozen["calibration_dataset_sha256"][str(seed)]):
+            raise ValueError(f"Frozen data mismatch on seed {seed}")
 
         rows, _ = run_ablation(
             test,
@@ -153,14 +179,27 @@ def main() -> int:
         ]
         rows.extend(policy_rows)
         for variant, client in clients.items():
-            rows.extend(
-                evaluate_ollama_baseline_rows(
-                    test,
-                    variant=variant,
-                    client=client,
-                    threat_mapping=threat_mapping,
-                )
-            )
+            if model_ids() != identity["model_digests"]:
+                raise ValueError("Model changed during run")
+            for offset in range(0, len(test), 25):
+                path = checkpoints / f"{seed}_{variant}_{offset:04d}.json"
+                batch = test[offset:offset + 25]
+                if args.resume and path.exists():
+                    chunk = json.loads(path.read_text(encoding="utf8"))
+                else:
+                    chunk = evaluate_ollama_baseline_rows(
+                        batch, variant=variant, client=client, threat_mapping=threat_mapping
+                    )
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(chunk), encoding="utf8")
+                    tmp.rename(path)
+                if [(r["scenario_id"], r["variant"], r["expected_decision"]) for r in chunk] != [
+                    (s.scenario_id, variant, s.expected_decision) for s in batch
+                ]:
+                    raise ValueError(f"Invalid checkpoint {path}")
+                rows.extend(chunk)
+                if (offset + len(batch)) % 250 == 0:
+                    print(f"{seed} {variant}: {offset + len(batch)}/{len(test)}")
 
         for row in rows:
             row["run_seed"] = seed
@@ -204,12 +243,15 @@ def main() -> int:
         "baseline_model_names": {
             "llm_self_check": args.self_check_model,
             "llm_safety_classifier": args.safety_model,
+            "llm_guard_custom": args.safety_model,
         },
     }
     (out / "baseline_ablation_summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
     )
 
+    if model_ids() != identity["model_digests"] or any(sha256_file(p) != identity["hashes"][str(p)] for p in inputs):
+        raise ValueError("Experiment inputs changed during run")
     manifest = build_run_manifest(
         experiment="E2 synthetic test split guardrail baseline evaluation",
         config_paths={
@@ -242,6 +284,8 @@ def main() -> int:
             "max_test_scenarios": args.max_test_scenarios,
             "baseline_model_names": summary["baseline_model_names"],
             "baseline_model_base_url": base_url,
+            "model_digests": identity["model_digests"],
+            "run_identity_sha256": sha256_file(state),
             "ollama_temperature": 0.0,
             "input_rows_sha256": sha256_file(rows_path),
         },
